@@ -32,7 +32,7 @@ describe("upsertJournalEntry", () => {
     upsertJournalEntry(db, group, {
       skipped: true,
       skipReason: "automated test run, no problem-solving",
-    });
+    }, "test-model");
 
     const row = db
       .query(`SELECT headline, summary FROM journal_entries WHERE date = ? AND project_id = ?`)
@@ -45,9 +45,9 @@ describe("upsertJournalEntry", () => {
 
   test("stub insertion is idempotent", () => {
     const skipped = { skipped: true as const, skipReason: "trivial" };
-    upsertJournalEntry(db, group, skipped);
+    upsertJournalEntry(db, group, skipped, "test-model");
     // Second call must not throw
-    upsertJournalEntry(db, group, skipped);
+    upsertJournalEntry(db, group, skipped, "test-model");
 
     const count = db
       .query(`SELECT COUNT(*) as n FROM journal_entries WHERE date = ? AND project_id = ?`)
@@ -62,7 +62,7 @@ describe("upsertJournalEntry", () => {
       summary: "We shipped it.",
       topics: ["shipping", "deployment"],
       openQuestions: ["What about rollback?"],
-    });
+    }, "test-model");
 
     const row = db
       .query(
@@ -82,21 +82,21 @@ describe("upsertJournalEntry", () => {
     expect(JSON.parse(row!.open_questions)).toEqual(["What about rollback?"]);
   });
 
-  test("real entry upsert is idempotent", () => {
+  test("regeneration updates the existing entry and its model", () => {
     upsertJournalEntry(db, group, {
       skipped: false,
       headline: "First headline",
       summary: "First summary.",
       topics: ["first"],
       openQuestions: [],
-    });
+    }, "first-model");
     upsertJournalEntry(db, group, {
       skipped: false,
       headline: "Second headline",
       summary: "Second summary.",
       topics: ["second"],
       openQuestions: [],
-    });
+    }, "second-model");
 
     const count = db
       .query(
@@ -106,9 +106,10 @@ describe("upsertJournalEntry", () => {
     expect(count.n).toBe(1);
 
     const row = db
-      .query(`SELECT headline FROM journal_entries WHERE date = ? AND project_id = ?`)
-      .get("2026-01-15", "my-project") as { headline: string } | null;
+      .query(`SELECT headline, model_used FROM journal_entries WHERE date = ? AND project_id = ?`)
+      .get("2026-01-15", "my-project") as { headline: string; model_used: string } | null;
     expect(row).not.toBeNull();
     expect(row!.headline).toBe("Second headline");
+    expect(row!.model_used).toBe("second-model");
   });
 });

@@ -1,11 +1,6 @@
 import { describe, test, expect, beforeEach, afterEach } from "bun:test";
-import {
-  existsSync,
-  readFileSync,
-  writeFileSync,
-  mkdtempSync,
-  rmSync,
-} from "fs";
+import type { Hono } from "hono";
+import { mkdtempSync, rmSync } from "fs";
 import { join } from "path";
 import { tmpdir } from "os";
 import { initDb, closeDb } from "../db";
@@ -13,43 +8,32 @@ import {
   defaultConfig,
   loadConfig,
   saveConfig,
-  resolveConfigPath,
 } from "../config";
 import { SyncManager } from "../sync";
 import { createApp } from "./server";
 
 describe("server", () => {
   let tempDir: string;
-  let db: ReturnType<typeof initDb>;
   let syncManager: SyncManager;
-  let originalConfigContent: string | null = null;
-  const configPath = resolveConfigPath();
+  let configPath: string;
+  let app: Hono;
 
   beforeEach(() => {
     tempDir = mkdtempSync(join(tmpdir(), "notebook-server-test-"));
-    db = initDb(join(tempDir, "test.db"));
+    const db = initDb(join(tempDir, "test.db"));
 
-    // Backup real config before each test
-    if (existsSync(configPath)) {
-      originalConfigContent = readFileSync(configPath, "utf-8");
-    } else {
-      originalConfigContent = null;
-    }
+    configPath = join(tempDir, "config.json");
 
     const config = defaultConfig();
     saveConfig(configPath, config);
     syncManager = new SyncManager(config, db);
+    app = createApp(db, syncManager, configPath);
   });
 
   afterEach(() => {
     syncManager.stopTimer();
     closeDb();
     rmSync(tempDir, { recursive: true, force: true });
-
-    // Restore real config
-    if (originalConfigContent !== null) {
-      writeFileSync(configPath, originalConfigContent);
-    }
   });
 
   /** Build a FormData with all required settings fields plus any extras */
@@ -71,17 +55,15 @@ describe("server", () => {
 
   describe("POST /settings remote source parsing", () => {
     test("saves remote sources with non-sequential (timestamp) indices", async () => {
-      const app = createApp(db, syncManager);
-
       const res = await app.request("/settings", {
         method: "POST",
         body: settingsForm({
-          remote_name_1709000000000: "Work MacBook",
-          remote_host_1709000000000: "jesse@macbook.local",
+          remote_name_1709000000000: "Example A",
+          remote_host_1709000000000: "user@work.example.invalid",
           remote_path_1709000000000: "~/.claude/projects",
           remote_enabled_1709000000000: "on",
-          remote_name_1709000099999: "Home Desktop",
-          remote_host_1709000099999: "jesse@desktop.local",
+          remote_name_1709000099999: "Example B",
+          remote_host_1709000099999: "user@home.example.invalid",
           remote_path_1709000099999: "/data/claude/projects",
           remote_enabled_1709000099999: "on",
         }),
@@ -90,15 +72,16 @@ describe("server", () => {
       expect(res.status).toBe(302);
       const saved = loadConfig(configPath);
       expect(saved.remote_sources).toHaveLength(2);
-      expect(saved.remote_sources[0]!.name).toBe("Work MacBook");
-      expect(saved.remote_sources[0]!.host).toBe("jesse@macbook.local");
-      expect(saved.remote_sources[1]!.name).toBe("Home Desktop");
+      expect(saved.remote_sources[0]!.name).toBe("Example A");
+      expect(saved.remote_sources[0]!.host).toBe("user@work.example.invalid");
+      expect(saved.remote_sources[1]!.name).toBe("Example B");
       expect(saved.remote_sources[1]!.path).toBe("/data/claude/projects");
+
+      const settings = await app.request("/settings");
+      expect(await settings.text()).toContain("user@work.example.invalid");
     });
 
     test("saves remote sources with sequential indices", async () => {
-      const app = createApp(db, syncManager);
-
       const res = await app.request("/settings", {
         method: "POST",
         body: settingsForm({
@@ -121,8 +104,6 @@ describe("server", () => {
     });
 
     test("saves mix of sequential and timestamp indices", async () => {
-      const app = createApp(db, syncManager);
-
       const res = await app.request("/settings", {
         method: "POST",
         body: settingsForm({
@@ -148,8 +129,6 @@ describe("server", () => {
     });
 
     test("saves auto_sync_interval", async () => {
-      const app = createApp(db, syncManager);
-
       const form = settingsForm();
       form.set("auto_sync_interval", "30");
 
@@ -166,7 +145,6 @@ describe("server", () => {
 
   describe("sync API routes", () => {
     test("GET /api/sync/status returns status HTML", async () => {
-      const app = createApp(db, syncManager);
       const res = await app.request("/api/sync/status");
       expect(res.status).toBe(200);
       const html = await res.text();
@@ -175,7 +153,6 @@ describe("server", () => {
     });
 
     test("POST /api/sync returns syncing status", async () => {
-      const app = createApp(db, syncManager);
       const res = await app.request("/api/sync", { method: "POST" });
       expect(res.status).toBe(200);
       const html = await res.text();

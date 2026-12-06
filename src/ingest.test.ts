@@ -1,9 +1,11 @@
 import { describe, test, expect, beforeEach, afterEach } from "bun:test";
 import { scanSources, ingestSessions } from "./ingest";
 import { initDb, closeDb } from "./db";
-import { mkdtempSync, rmSync, mkdirSync, writeFileSync, copyFileSync } from "fs";
+import { mkdtempSync, rmSync, mkdirSync, writeFileSync, copyFileSync, symlinkSync } from "fs";
 import { join } from "path";
 import { tmpdir } from "os";
+import { renderSessionDetail } from "./web/views/session";
+import { groupSessionsByDateAndProject } from "./summarize";
 
 
 describe("scanSources", () => {
@@ -64,6 +66,75 @@ describe("ingestSessions", () => {
   afterEach(() => {
     closeDb();
     rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  test.each(["pi", "omp"] as const)("ingests only the active %s branch", (format) => {
+    const timestamp = "2026-04-25T12:30:00Z";
+    const file = join(tempDir, "tree-with-a-different-filename.jsonl");
+    writeFileSync(file, [
+      ...(format === "omp" ? [{ type: "title", v: 1, title: "Retest upload" }] : []),
+      { type: "session", version: 3, id: "tree-session", cwd: "/test/work tree", timestamp },
+      { type: "message", id: "root", parentId: null, timestamp, message: { role: "user", content: "Fix the upload" } },
+      { type: "message", id: "old", parentId: "root", timestamp, message: { role: "assistant", content: "Abandoned approach" } },
+      { type: "message", id: "new", parentId: "root", timestamp, message: { role: "assistant", content: [
+        { type: "thinking", thinking: "Private reasoning" },
+        { type: "text", text: "Fixed the upload" },
+        { type: "toolCall", name: "read", arguments: { path: "/hidden" } },
+      ] } },
+      { type: "message", id: "tool", parentId: "new", timestamp, message: { role: "toolResult", content: "Private tool output" } },
+      ...(format === "omp" ? [{ type: "model_usage", id: "usage", parentId: "old", activeLeafId: "tool", timestamp }] : []),
+    ].map((row) => JSON.stringify(row)).join("\n") + '\n{"partial":');
+
+    expect(ingestSessions(scanSources([tempDir], []), db)).toEqual({ ingested: 1, skipped: 0, errors: [] });
+    expect(db.query("SELECT id, project_path, message_count FROM sessions").get()).toEqual({
+      id: "tree-session", project_path: "/test/work tree", message_count: 2,
+    });
+    const html = renderSessionDetail(db, "tree-session");
+    expect(html).toContain("Fixed the upload");
+    expect(html).toContain(`msg-label">${format === "pi" ? "Pi" : "omp"}</div>`);
+    expect(html).toContain(format === "pi" ? "pi --session " : "omp --resume ");
+    expect(html).not.toMatch(/Abandoned approach|Private reasoning|Private tool output|claude --resume/);
+  });
+
+  test("ingests Evener v2 exchanges without logs, machinery, or compaction copies", () => {
+    const timestamp = "2026-04-25T12:30:00Z";
+    const file = join(tempDir, "evener-session.transcript.jsonl");
+    writeFileSync(file, [
+      { kind: "header", format_version: 2, session_id: "evener-session", working_dir: "/work/my-app", created_at: timestamp, build_version: "0.8.0" },
+      { kind: "entry", seq: 0, turn: { kind: "USER_INPUT", timestamp, message: { role: "user", content: [
+        { kind: "text", text: "Fix pagination" }, { kind: "text", text: "Internal machinery", machinery: true },
+      ] } } },
+      { kind: "entry", seq: 1, turn: { kind: "ASSISTANT", timestamp, message: { role: "assistant", content: [
+        { kind: "thinking", thinking: "Private reasoning" }, { kind: "text", text: "Found the boundary bug" },
+      ] } } },
+      { kind: "entry", seq: 2, turn: { kind: "COMMUNICATE", timestamp, communicate: { message: "Fixed pagination" } } },
+      { kind: "entry", seq: 3, turn: { kind: "USER_INPUT", timestamp, original_ordinal: 0, message: { role: "user", content: [
+        { kind: "text", text: "Replay copy" },
+      ] } } },
+    ].map((row) => JSON.stringify(row)).join("\n"));
+    writeFileSync(join(tempDir, "evener-session.api.jsonl"), "private provider log");
+    const projects = join(tempDir, "evener", "projects");
+    const sessions = join(projects, "my-app", "sessions");
+    const worktree = join(sessions, "evener-session", "worktrees", "checkout");
+    mkdirSync(worktree, { recursive: true });
+    copyFileSync(file, join(sessions, "evener-session.transcript.jsonl"));
+    copyFileSync(file, join(worktree, "copied.transcript.jsonl"));
+    symlinkSync(sessions, join(projects, "my-app", "alias"));
+    expect(scanSources([projects], [])).toEqual([join(sessions, "evener-session.transcript.jsonl")]);
+    rmSync(join(tempDir, "evener"), { recursive: true });
+    writeFileSync(join(tempDir, "evener-session.log.jsonl"), "private event log");
+
+    expect(ingestSessions(scanSources([tempDir], []), db)).toEqual({ ingested: 1, skipped: 0, errors: [] });
+    expect(db.query("SELECT id, project_path, version, message_count FROM sessions").get()).toEqual({
+      id: "evener-session", project_path: "/work/my-app", version: "0.8.0", message_count: 3,
+    });
+    const html = renderSessionDetail(db, "evener-session");
+    expect(html).toContain("Fixed pagination");
+    expect(html).toContain('msg-label">Evener</div>');
+    expect(html).toContain("evener --dir ");
+    expect(html).not.toMatch(/Internal machinery|Private reasoning|Replay copy|claude --resume/);
+    expect(groupSessionsByDateAndProject(db, "2026-04-25", "my-app")[0]?.sessionIds)
+      .toEqual(["evener-session"]);
   });
 
   test("ingests a session file into the database", () => {

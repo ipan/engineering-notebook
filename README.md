@@ -1,6 +1,6 @@
 # Engineering Notebook
 
-A CLI tool that ingests [Claude Code](https://docs.anthropic.com/en/docs/claude-code) and [Codex](https://openai.com/index/introducing-codex/) session transcripts, generates LLM-powered daily summaries, and serves a web UI for browsing your engineering journal.
+A CLI tool that ingests Claude Code, Codex, [Pi](https://pi.dev/), [omp](https://omp.sh/), and [Evener](https://github.com/prime-radiant-inc/evener) session transcripts, generates LLM-powered daily summaries, and serves a web UI for browsing your engineering journal.
 
 Think of it as an automatic engineering diary — it watches your AI coding sessions and distills them into a searchable, browsable narrative of what you built, what problems you hit, and what decisions you made.
 
@@ -8,8 +8,8 @@ Think of it as an automatic engineering diary — it watches your AI coding sess
 
 ## How It Works
 
-1. **Ingest** — Scans directories of Claude Code and Codex JSONL session files, parses out the human-readable conversation (stripping tool calls, thinking blocks, etc.), and stores them in SQLite.
-2. **Summarize** — Groups sessions by date and project, then uses Claude to write concise engineering journal entries with headlines, summaries, topics, and open questions.
+1. **Ingest** — Reads saved sessions and stores the human-readable conversation in SQLite, excluding tool output and reasoning.
+2. **Summarize** — Groups sessions by date and project, then uses Codex or Claude to write concise engineering journal entries with headlines, summaries, topics, and open questions.
 3. **Serve** — Runs a web server with a browsable UI: daily journal, project timelines, calendar/Gantt view, session transcripts, full-text search, and an iCal feed.
 
 ## Install
@@ -26,10 +26,11 @@ bun link  # makes `engineering-notebook` available globally
 ## Quick Start
 
 ```sh
-# 1. Ingest your sessions (defaults to ~/.claude/projects and ~/.codex/sessions)
+# 1. Ingest sessions from the standard directories
 engineering-notebook ingest
 
-# 2. Generate journal summaries (requires ANTHROPIC_API_KEY)
+# 2. Sign in to Codex with ChatGPT and generate journal summaries
+codex login
 engineering-notebook summarize --all
 
 # 3. Browse your journal
@@ -51,7 +52,7 @@ The web interface has several views:
 |:---:|:---:|
 | Calendar/Gantt view | Full-text search |
 
-Each session transcript includes a resume command (`claude --resume <id>`) with a copy button for picking up where you left off.
+Each session transcript includes a command for resuming it in its original tool, with a copy button.
 
 ## Usage
 
@@ -68,6 +69,10 @@ engineering-notebook ingest --force            # re-ingest already-processed ses
 ### `engineering-notebook summarize`
 
 Generate LLM summaries for ingested sessions.
+
+Install the [Codex CLI](https://developers.openai.com/codex/cli) and sign in with `codex login` on the machine running the notebook. `codex login status` checks your saved login. No OpenAI API key is required with ChatGPT sign-in.
+
+The same summary settings apply to the CLI, background sync, and web requests. Codex receives the selected transcript text and runs read-only without saving a Codex session. Choose a model and reasoning effort available to your account. Set `summary_provider` to `"claude"` to use Claude Code instead.
 
 ```sh
 engineering-notebook summarize --all                      # summarize everything unsummarized
@@ -93,12 +98,18 @@ Config lives at `~/.config/engineering-notebook/config.json`:
 
 ```json
 {
-  "sources": ["~/.claude/projects", "~/.codex/sessions"],
+  "sources": [
+    "~/.claude/projects", "~/.codex/sessions",
+    "~/.pi/agent/sessions", "~/.omp/agent/sessions", "~/.local/state/evener/projects"
+  ],
   "exclude": ["-private-tmp*", "*-skill-test-*"],
   "db_path": "~/.config/engineering-notebook/notebook.db",
   "port": 3000,
   "day_start_hour": 5,
   "summary_instructions": "",
+  "summary_provider": "codex",
+  "summary_model": "",
+  "summary_reasoning_effort": "low",
   "remote_sources": [],
   "auto_sync_interval": 60
 }
@@ -106,14 +117,19 @@ Config lives at `~/.config/engineering-notebook/config.json`:
 
 | Field                  | Description                                                                              | Default                                        |
 | ---------------------- | ---------------------------------------------------------------------------------------- | ---------------------------------------------- |
-| `sources`              | Directories to scan for session files                                                    | `["~/.claude/projects", "~/.codex/sessions"]`  |
+| `sources`              | Directories to scan for session files                                                    | Standard directories shown above              |
 | `exclude`              | Glob patterns for directories to skip                                                    | `["-private-tmp*", "*-skill-test-*"]`          |
 | `db_path`              | SQLite database location                                                                 | `~/.config/engineering-notebook/notebook.db`   |
 | `port`                 | Web server port                                                                          | `3000`                                         |
 | `day_start_hour`       | Hour (0-23) when a "day" starts (for grouping late-night sessions with the previous day) | `5`                                            |
 | `summary_instructions` | Custom instructions appended to the LLM summarization prompt                             | `""`                                           |
+| `summary_provider`     | `codex` (ChatGPT sign-in) or `claude` (Claude Code login)                                  | `"codex"`                                      |
+| `summary_model`        | Model ID; empty uses `gpt-6.1-sol` for Codex or Claude Haiku for Claude                    | `""`                                           |
+| `summary_reasoning_effort` | Codex reasoning effort; model support varies (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`) | `"low"` |
 | `remote_sources`       | SSH remote sources to sync before ingesting                                              | `[]`                                           |
 | `auto_sync_interval`   | Seconds between auto-syncs when serving                                                  | `60`                                           |
+
+Pi and omp imports follow the saved active branch. Evener imports its `.transcript.jsonl` v2 conversations, not provider API or event logs. If `XDG_STATE_HOME` is set, the default Evener path is `$XDG_STATE_HOME/evener/projects`. To import a custom session directory, add it to `sources` or pass `--source`. Existing customized source lists are preserved.
 
 ### Remote Sources
 
@@ -154,7 +170,7 @@ bun src/index.ts  # run from source
 
 - [Bun](https://bun.sh) — runtime, bundler, test runner, SQLite
 - [Hono](https://hono.dev) — web framework
-- [Anthropic SDK](https://github.com/anthropics/anthropic-sdk-typescript) — LLM summarization (Claude Haiku)
+- [Codex CLI](https://developers.openai.com/codex/cli) or the Claude Agent SDK — LLM summarization
 - [HTMX](https://htmx.org) — interactive web UI without a JS framework
 
 ## License

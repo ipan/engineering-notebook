@@ -1,7 +1,6 @@
 import { escapeHtml, formatTimeAmPm } from "./helpers";
-
-const MESSAGE_REGEX =
-  /^\*\*([^()]+?)\s*\((?:\d{4}-\d{2}-\d{2}\s+)?(\d{2}:\d{2})\):\*\*\s*(.+)$/;
+import { assistantNames, type SessionFormat } from "../../session-formats";
+import { TRANSCRIPT_MESSAGE } from "../../conversation-markdown";
 
 export function inferUserDisplayName(projectPath: string | null | undefined): string {
   if (!projectPath) return "User";
@@ -15,7 +14,10 @@ export function inferUserDisplayName(projectPath: string | null | undefined): st
   return "User";
 }
 
-export function inferAssistantDisplayName(sourcePath: string | null | undefined): string {
+export function inferAssistantDisplayName(
+  sourcePath: string | null | undefined, sourceFormat?: SessionFormat | null,
+): string {
+  if (sourceFormat) return assistantNames[sourceFormat];
   if (!sourcePath) return "Claude";
   const normalized = sourcePath.replace(/\\/g, "/").toLowerCase();
   return normalized.includes("/.codex/") ? "Codex" : "Claude";
@@ -23,7 +25,7 @@ export function inferAssistantDisplayName(sourcePath: string | null | undefined)
 
 function isAssistantSpeaker(speaker: string): boolean {
   const normalized = speaker.trim().toLowerCase();
-  return normalized === "claude" || normalized === "assistant" || normalized === "codex";
+  return normalized === "assistant" || Object.hasOwn(assistantNames, normalized);
 }
 
 type ParsedMessage = {
@@ -44,10 +46,10 @@ function parseMessages(
   let current: ParsedMessage | null = null;
 
   for (const line of lines) {
-    const match = line.match(MESSAGE_REGEX);
-    if (match) {
+    const message = TRANSCRIPT_MESSAGE.exec(line)?.groups;
+    if (message) {
       if (current) messages.push(current);
-      const speaker = match[1]!.trim();
+      const speaker = message.speaker!.trim();
       const role: "user" | "claude" = isAssistantSpeaker(speaker) ? "claude" : "user";
       const displayName =
         speaker === "User" || speaker === "Human" ? userDisplayName :
@@ -55,8 +57,8 @@ function parseMessages(
       current = {
         speaker,
         displayName,
-        time: match[2]!,
-        body: match[3]!,
+        time: message.time!,
+        body: message.body!,
         role,
       };
     } else if (current) {

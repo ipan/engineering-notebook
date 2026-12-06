@@ -5,6 +5,14 @@ import { join } from "path";
 import { homedir } from "os";
 import { tmpdir } from "os";
 
+const standardSources = [
+  "~/.claude/projects",
+  "~/.codex/sessions",
+  "~/.pi/agent/sessions",
+  "~/.omp/agent/sessions",
+  join(process.env.XDG_STATE_HOME || "~/.local/state", "evener", "projects"),
+];
+
 describe("config", () => {
   let tempDir: string;
 
@@ -18,7 +26,7 @@ describe("config", () => {
 
   test("defaultConfig has expected shape", () => {
     const config = defaultConfig();
-    expect(config.sources).toEqual(["~/.claude/projects", "~/.codex/sessions"]);
+    expect(config.sources).toEqual(standardSources);
     expect(config.exclude).toContain("-private-tmp*");
     expect(config.port).toBe(3000);
     expect(config.db_path).toContain("notebook.db");
@@ -26,7 +34,7 @@ describe("config", () => {
 
   test("loadConfig returns default when no file exists", () => {
     const config = loadConfig(join(tempDir, "nonexistent.json"));
-    expect(config.sources).toEqual(["~/.claude/projects", "~/.codex/sessions"]);
+    expect(config.sources).toEqual(standardSources);
   });
 
   test("saveConfig writes and loadConfig reads back", () => {
@@ -37,6 +45,9 @@ describe("config", () => {
       db_path: join(tempDir, "test.db"),
       port: 4000,
       day_start_hour: 5,
+      summary_provider: "codex",
+      summary_model: "gpt-6.1-sol",
+      summary_reasoning_effort: "high",
       summary_instructions: "",
       remote_sources: [],
       auto_sync_interval: 60,
@@ -46,20 +57,24 @@ describe("config", () => {
     expect(loaded).toEqual(config);
   });
 
-  test("migrates legacy default sources to include Codex sessions", () => {
+  test.each([
+    ["~/.claude/projects"],
+    ["~/.claude/projects", "~/.codex/sessions"],
+  ].map((sources) => [sources] as const))("migrates legacy default sources %j", (sources) => {
     const configPath = join(tempDir, "legacy-config.json");
-    writeFileSync(configPath, JSON.stringify({ sources: ["~/.claude/projects"] }));
+    writeFileSync(configPath, JSON.stringify({ sources }));
 
     const loaded = loadConfig(configPath);
-    expect(loaded.sources).toEqual(["~/.claude/projects", "~/.codex/sessions"]);
+    expect(loaded.sources).toEqual(standardSources);
   });
 
-  test("does not migrate custom single-source configs", () => {
+  test("preserves a customized source list", () => {
     const configPath = join(tempDir, "custom-config.json");
-    writeFileSync(configPath, JSON.stringify({ sources: ["/custom/path"] }));
+    const sources = ["~/.claude/projects", "/custom/path"];
+    writeFileSync(configPath, JSON.stringify({ sources }));
 
     const loaded = loadConfig(configPath);
-    expect(loaded.sources).toEqual(["/custom/path"]);
+    expect(loaded.sources).toEqual(sources);
   });
 });
 

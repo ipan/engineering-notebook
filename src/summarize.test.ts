@@ -1,7 +1,7 @@
 import { describe, test, expect, beforeEach, afterEach } from "bun:test";
 import { groupSessionsByDateAndProject, buildSummaryPrompt, parseSummaryResponse, logicalDate, splitConversationByDay } from "./summarize";
 import { initDb, closeDb } from "./db";
-import { mkdtempSync, rmSync } from "fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "fs";
 import { join } from "path";
 import { tmpdir } from "os";
 
@@ -33,6 +33,66 @@ describe("summarize", () => {
   afterEach(() => {
     closeDb();
     rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  test.each([
+    ["summary", "Summarized: 1, Skipped: 0, Errors: 0", { headline: "Fixed the bug", model_used: "test-model" }],
+    ["skip", "Summarized: 0, Skipped: 1, Errors: 0", { headline: "", model_used: "test-model" }],
+    ["error", "Summarized: 0, Skipped: 0, Errors: 1", null],
+    ["refusal", "Summarized: 0, Skipped: 0, Errors: 1", null],
+    ["empty-summary", "Summarized: 0, Skipped: 0, Errors: 1", null],
+    ["empty-skip-reason", "Summarized: 0, Skipped: 0, Errors: 1", null],
+    ["invalid-topics", "Summarized: 0, Skipped: 0, Errors: 1", null],
+  ] as const)("Codex CLI handles %s with the configured model and reasoning effort", async (mode, counts, entry) => {
+    const configDir = join(tempDir, ".config", "engineering-notebook");
+    mkdirSync(configDir, { recursive: true });
+    writeFileSync(join(configDir, "config.json"), JSON.stringify({
+      db_path: join(tempDir, "test.db"),
+      summary_model: "test-model",
+      summary_reasoning_effort: "high",
+    }));
+    writeFileSync(join(tempDir, "codex"), `#!/bin/sh
+set -eu
+test "$1" = exec
+case " $* " in *' --model test-model '*) ;; *) exit 2 ;; esac
+case " $* " in *' -c model_reasoning_effort="high" '*) ;; *) exit 3 ;; esac
+test "$PWD" != "$NOTEBOOK_TEST_REPO"
+/usr/bin/grep -q 'Fix the bug'
+case "$NOTEBOOK_TEST_MODE" in
+  skip) echo '{"skipped":true,"skipReason":"No engineering work","headline":"","summary":"","topics":[],"openQuestions":[]}';;
+  error) echo 'Not logged in' >&2; exit 1;;
+  refusal) echo '{"journal":"I cannot summarize this."}';;
+  empty-summary) echo '{"skipped":false,"skipReason":"","headline":"Fixed the bug","summary":"","topics":[],"openQuestions":[]}';;
+  empty-skip-reason) echo '{"skipped":true,"skipReason":"  ","headline":"","summary":"","topics":[],"openQuestions":[]}';;
+  invalid-topics) echo '{"skipped":false,"skipReason":"","headline":"Fixed the bug","summary":"I fixed the bug.","topics":[1],"openQuestions":[]}';;
+  *) echo '{"skipped":false,"skipReason":"","headline":"Fixed the bug","summary":"I fixed the bug.","topics":["bugfix"],"openQuestions":["Verify rollout"]}';;
+esac
+`, { mode: 0o755 });
+    const proc = Bun.spawn([process.execPath, join(import.meta.dir, "index.ts"), "summarize", "--all"], {
+      env: {
+        ...process.env,
+        HOME: tempDir,
+        PATH: tempDir,
+        NOTEBOOK_TEST_MODE: mode,
+        NOTEBOOK_TEST_REPO: process.cwd(),
+      },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect(stdout).toContain(counts);
+    if (mode === "error") expect(stderr).toContain("Not logged in");
+    if (mode !== "summary" && mode !== "skip" && mode !== "error") {
+      expect(stderr).toContain("Codex returned an invalid summary");
+    }
+    expect(db.query("SELECT headline, model_used FROM journal_entries").get()).toEqual(entry);
+    if (mode === "summary") {
+      expect(db.query("SELECT summary, topics, open_questions FROM journal_entries").get()).toEqual({
+        summary: "I fixed the bug.",
+        topics: '["bugfix"]',
+        open_questions: '["Verify rollout"]',
+      });
+    }
   });
 
   test("groupSessionsByDateAndProject groups correctly", () => {
@@ -159,13 +219,13 @@ describe("splitConversationByDay", () => {
     expect(result.get("2026-02-20")).toContain("Second message");
   });
 
-  test("splits messages across midnight boundary using logical date", () => {
+  test("keeps dotted speaker names across a logical-day boundary", () => {
     const md = [
-      "**User (2026-02-20 22:00):** Late night work",
-      "**Claude (2026-02-20 22:05):** Working on it.",
-      "**User (2026-02-21 01:30):** Still going",
-      "**Claude (2026-02-21 01:35):** Almost done.",
-      "**User (2026-02-21 06:00):** Morning follow-up",
+      "**ivan.pan (2026-02-20 22:00):** Late night work",
+      "**Pi (2026-02-20 22:05):** Working on it.",
+      "**ivan.pan (2026-02-21 01:30):** Still going",
+      "**Pi (2026-02-21 01:35):** Almost done.",
+      "**ivan.pan (2026-02-21 06:00):** Morning follow-up",
     ].join("\n");
     const result = splitConversationByDay(md, 5)!;
     expect(result.size).toBe(2);
@@ -173,6 +233,7 @@ describe("splitConversationByDay", () => {
     expect(result.get("2026-02-20")).toContain("Late night work");
     expect(result.get("2026-02-20")).toContain("Still going");
     expect(result.get("2026-02-20")).toContain("Almost done.");
+    expect(result.get("2026-02-20")).not.toContain("Morning follow-up");
     // 06:00 belongs to Feb 21
     expect(result.get("2026-02-21")).toContain("Morning follow-up");
   });
@@ -247,6 +308,25 @@ describe("groupSessionsByDateAndProject - midnight spanning", () => {
     // Only Feb 21 should remain
     expect(groups.length).toBe(1);
     expect(groups[0]!.date).toBe("2026-02-21");
+  });
+
+  test("regenerates an existing day when a newly imported session is not covered", () => {
+    db.exec(`
+      INSERT INTO sessions (id, project_id, project_path, source_path, started_at, ingested_at)
+      VALUES ('s-new', 'myapp', '/test/myapp', '/tmp/new.jsonl', '2026-02-21T04:00:00Z', datetime('now'));
+      INSERT INTO conversations (session_id, conversation_markdown, extracted_at)
+      VALUES ('s-new', '**User (2026-02-21 04:00):** Recheck rollout', datetime('now'));
+      INSERT INTO journal_entries (date, project_id, session_ids, headline, summary, generated_at, model_used)
+      VALUES
+        ('2026-02-20', 'myapp', '["s-midnight"]', 'Existing headline', 'Existing summary', datetime('now'), 'test-model'),
+        ('2026-02-21', 'myapp', '["s-midnight"]', 'Covered headline', 'Covered summary', datetime('now'), 'test-model');
+    `);
+    const groups = groupSessionsByDateAndProject(db);
+    expect(groups.map(({ date, sessionIds }) => ({ date, sessionIds }))).toEqual([
+      { date: "2026-02-20", sessionIds: ["s-midnight", "s-new"] },
+    ]);
+    expect(groups[0]!.conversations.join("\n")).toContain("Late night refactor");
+    expect(groups[0]!.conversations.join("\n")).toContain("Recheck rollout");
   });
 
   test("filterDate works with logical dates", () => {

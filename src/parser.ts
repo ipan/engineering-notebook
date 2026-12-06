@@ -1,5 +1,6 @@
 import { readFileSync } from "fs";
 import { basename } from "path";
+import { assistantNames, parseEvenerSession, parseTreeSession, sessionRecords, type SessionContent } from "./session-formats";
 
 export type MessageRole = "user" | "assistant";
 
@@ -9,18 +10,10 @@ export type ParsedMessage = {
   timestamp: string;
 };
 
-export type ParsedSession = {
-  sessionId: string;
-  parentSessionId: string | null;
-  projectPath: string;
+export type ParsedSession = SessionContent & {
   projectName: string;
   userDisplayName: string;
   assistantDisplayName: string;
-  gitBranch: string | null;
-  version: string | null;
-  startedAt: string;
-  endedAt: string | null;
-  messages: ParsedMessage[];
   messageCount: number;
   toMarkdown: () => string;
 };
@@ -157,7 +150,7 @@ function isCodexBoilerplateUserMessage(text: string): boolean {
 
 export function parseSession(filePath: string): ParsedSession {
   const raw = readFileSync(filePath, "utf-8");
-  const lines = raw.trim().split("\n").filter(Boolean);
+  const records = sessionRecords(raw);
 
   // Default to file basename for compatibility; overwritten when available.
   const fileSessionId = basename(filePath, ".jsonl");
@@ -172,14 +165,19 @@ export function parseSession(filePath: string): ParsedSession {
   let lastTimestamp: string | null = null;
   const messages: ParsedMessage[] = [];
   let codexFormat = false;
-  let assistantDisplayName = "Claude";
+  let ompTitle = false;
+  const isSubagent = filePath.includes("/subagents/");
 
-  for (const line of lines) {
-    let parsed: RawRecord | CodexRecord;
-    try {
-      parsed = JSON.parse(line);
-    } catch {
-      continue; // skip malformed lines
+  for (const parsed of records) {
+    if (parsed.type === "title" && parsed.v === 1) {
+      ompTitle = true;
+      continue;
+    }
+    if (parsed.type === "session") {
+      return finishSession(parseTreeSession(parsed, records, filePath, ompTitle));
+    }
+    if (parsed.kind === "header" && parsed.format_version === 2 && filePath.endsWith(".transcript.jsonl")) {
+      return finishSession(parseEvenerSession(parsed, records, filePath));
     }
 
     const codexRecord = parsed as CodexRecord;
@@ -192,9 +190,6 @@ export function parseSession(filePath: string): ParsedSession {
       }
 
       if (codexRecord.type === "session_meta") {
-        if (codexRecord.payload?.originator?.toLowerCase().includes("codex")) {
-          assistantDisplayName = "Codex";
-        }
         if (codexRecord.payload?.id) sessionId = codexRecord.payload.id;
         if (codexRecord.payload?.cwd && !projectPath) projectPath = codexRecord.payload.cwd;
         if (codexRecord.payload?.cli_version && !version) version = codexRecord.payload.cli_version;
@@ -228,10 +223,9 @@ export function parseSession(filePath: string): ParsedSession {
     // Track the first sessionId we see to detect continuations.
     // Subagent files (path contains /subagents/) always have the parent's
     // sessionId in every record — this is expected, not a continuation.
-    const isSubagentFile = filePath.includes("/subagents/");
     if (record.sessionId && !firstRecordSessionId) {
       firstRecordSessionId = record.sessionId;
-      if (!isSubagentFile && firstRecordSessionId !== fileSessionId) {
+      if (!isSubagent && firstRecordSessionId !== fileSessionId) {
         parentSessionId = firstRecordSessionId;
       }
     }
@@ -276,29 +270,36 @@ export function parseSession(filePath: string): ParsedSession {
     }
   }
 
-  const projectName = projectNameFromPath(projectPath);
-  const userDisplayName = userDisplayNameFromPath(projectPath);
-  if (codexFormat && assistantDisplayName === "Claude") {
-    assistantDisplayName = "Codex";
-  }
-
-  return {
+  return finishSession({
     sessionId,
     parentSessionId,
     projectPath,
-    projectName,
-    userDisplayName,
-    assistantDisplayName,
     gitBranch,
     version,
     startedAt: firstTimestamp || "",
-    endedAt: lastTimestamp || null,
+    endedAt: lastTimestamp,
+    sourceFormat: codexFormat ? "codex" : "claude",
+    isSubagent,
     messages,
+  });
+}
+
+function finishSession(content: SessionContent): ParsedSession {
+  const { projectPath, gitBranch, startedAt, endedAt, messages } = content;
+  const projectName = projectNameFromPath(projectPath);
+  const userDisplayName = userDisplayNameFromPath(projectPath);
+  const assistantDisplayName = assistantNames[content.sourceFormat];
+
+  return {
+    ...content,
+    projectName,
+    userDisplayName,
+    assistantDisplayName,
     messageCount: messages.length,
     toMarkdown() {
-      const startTime = firstTimestamp ? formatTime(firstTimestamp) : "??:??";
-      const endTime = lastTimestamp ? formatTime(lastTimestamp) : "??:??";
-      const date = firstTimestamp ? formatDate(firstTimestamp) : "unknown";
+      const startTime = startedAt ? formatTime(startedAt) : "??:??";
+      const endTime = endedAt ? formatTime(endedAt) : "??:??";
+      const date = startedAt ? formatDate(startedAt) : "unknown";
 
       let md = `# Session: ${projectName}\n`;
       md += `**Date:** ${date} ${startTime} - ${endTime}`;

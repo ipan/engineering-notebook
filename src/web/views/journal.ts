@@ -2,6 +2,7 @@ import { Database } from "bun:sqlite";
 import { escapeHtml, formatDateShort, formatDate, formatTimeAmPm, formatTime, groupByTimeBucket } from "./helpers";
 import { inferAssistantDisplayName, inferUserDisplayName, renderConversation } from "./conversation";
 import { renderSessionFooter } from "./session";
+import type { SessionFormat } from "../../session-formats";
 
 type JournalEntryRow = {
   id: number;
@@ -170,11 +171,13 @@ export function renderEntryConversations(db: Database, entryId: number, sessionI
   const sessionId = sessionIds[idx]!;
 
   const convo = db.query(`
-    SELECT c.conversation_markdown, s.project_path, s.source_path
-    FROM conversations c
-    JOIN sessions s ON s.id = c.session_id
-    WHERE c.session_id = ?
-  `).get(sessionId) as { conversation_markdown: string; project_path: string; source_path: string } | null;
+    SELECT c.conversation_markdown, s.project_path, s.source_path, s.source_format
+    FROM sessions s
+    LEFT JOIN conversations c ON c.session_id = s.id
+    WHERE s.id = ?
+  `).get(sessionId) as {
+    conversation_markdown: string | null; project_path: string; source_path: string; source_format: SessionFormat | null;
+  } | null;
 
   let html = `<button class="panel-dismiss" onclick="this.parentElement.innerHTML='<div class=\\'empty-state\\'>Select an entry to view conversations.</div>'">&times;</button>`;
   // Session navigator
@@ -190,19 +193,18 @@ export function renderEntryConversations(db: Database, entryId: number, sessionI
     html += `</div>`;
   }
 
-  if (convo) {
+  if (convo?.conversation_markdown) {
     html += renderConversation(
       convo.conversation_markdown,
       inferUserDisplayName(convo.project_path),
-      inferAssistantDisplayName(convo.source_path)
+      inferAssistantDisplayName(convo.source_path, convo.source_format)
     );
   } else {
     html += '<div class="empty-state">Conversation not available.</div>';
   }
 
-  const sessionMeta = db.query(`SELECT project_path, source_path FROM sessions WHERE id = ?`).get(sessionId) as { project_path: string; source_path: string } | null;
-  if (sessionMeta) {
-    html += renderSessionFooter(sessionId, sessionMeta.project_path, sessionMeta.source_path);
+  if (convo) {
+    html += renderSessionFooter(sessionId, convo.project_path, convo.source_path, convo.source_format);
   }
 
   return html;

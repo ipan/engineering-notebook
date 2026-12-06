@@ -11,7 +11,7 @@ import { escapeHtml } from "./views/helpers";
 import { loadConfig, saveConfig, resolveConfigPath, type RemoteSource } from "../config";
 import type { SyncManager } from "../sync";
 
-export function createApp(db: Database, syncManager: SyncManager): Hono {
+export function createApp(db: Database, syncManager: SyncManager, configPath = resolveConfigPath()): Hono {
   const app = new Hono();
 
   // ──────────────────────────────────────────
@@ -33,7 +33,7 @@ export function createApp(db: Database, syncManager: SyncManager): Hono {
 
   // Projects — path-based routes (new, canonical)
   app.get("/projects/:project/:entry", (c) => {
-    const config = loadConfig();
+    const config = loadConfig(configPath);
     const projectId = c.req.param("project");
     const entryId = parseInt(c.req.param("entry"));
     const { panel1, panel2, panel3 } = renderProjectsPage(db, projectId, isNaN(entryId) ? undefined : entryId, config.exclude, config.day_start_hour);
@@ -46,7 +46,7 @@ export function createApp(db: Database, syncManager: SyncManager): Hono {
   });
 
   app.get("/projects/:project", (c) => {
-    const config = loadConfig();
+    const config = loadConfig(configPath);
     const projectId = c.req.param("project");
     const { panel1, panel2, panel3 } = renderProjectsPage(db, projectId, undefined, config.exclude, config.day_start_hour);
     return c.html(renderLayout("Projects — Engineering Notebook", {
@@ -59,7 +59,7 @@ export function createApp(db: Database, syncManager: SyncManager): Hono {
 
   // Projects — query-param routes (kept for backwards compatibility)
   app.get("/projects", (c) => {
-    const config = loadConfig();
+    const config = loadConfig(configPath);
     const projectId = c.req.query("project") || undefined;
     const entryId = c.req.query("entry") ? parseInt(c.req.query("entry")!) : undefined;
     const { panel1, panel2, panel3 } = renderProjectsPage(db, projectId, entryId, config.exclude, config.day_start_hour);
@@ -99,7 +99,7 @@ export function createApp(db: Database, syncManager: SyncManager): Hono {
 
   // Calendar
   app.get("/calendar", (c) => {
-    const config = loadConfig();
+    const config = loadConfig(configPath);
     const mode = (c.req.query("mode") === "month" ? "month" : "week") as "week" | "month";
     const today = new Date().toISOString().slice(0, 10);
     const ref = c.req.query("ref") || (mode === "month" ? today.slice(0, 7) + "-01" : weekMonday(today));
@@ -113,7 +113,7 @@ export function createApp(db: Database, syncManager: SyncManager): Hono {
 
   // iCal feed
   app.get("/api/calendar.ics", (c) => {
-    const config = loadConfig();
+    const config = loadConfig(configPath);
     const ical = renderIcalFeed(db, config.exclude);
     return new Response(ical, {
       headers: { "Content-Type": "text/calendar; charset=utf-8" },
@@ -122,15 +122,14 @@ export function createApp(db: Database, syncManager: SyncManager): Hono {
 
   // Settings (GET)
   app.get("/settings", (c) => {
-    const config = loadConfig();
+    const config = loadConfig(configPath);
     return c.html(renderLayout("Settings — Engineering Notebook", { body: renderSettings(config) }));
   });
 
   // Settings (POST)
   app.post("/settings", async (c) => {
     const body = await c.req.parseBody();
-    const config = loadConfig();
-    const configPath = resolveConfigPath();
+    const config = loadConfig(configPath);
 
     config.summary_instructions = (body.summary_instructions as string) || "";
     const dayStart = parseInt((body.day_start_hour as string) || "5", 10);
@@ -186,7 +185,7 @@ export function createApp(db: Database, syncManager: SyncManager): Hono {
 
   // Projects: load timeline for a project (Panel 2)
   app.get("/api/projects/timeline", (c) => {
-    const config = loadConfig();
+    const config = loadConfig(configPath);
     const projectId = c.req.query("project");
     if (!projectId) return c.text("Missing project", 400);
     return c.html(renderProjectTimeline(db, projectId, undefined, config.day_start_hour));

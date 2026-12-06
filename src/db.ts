@@ -32,6 +32,7 @@ export function initDb(dbPath: string): Database {
       project_id TEXT NOT NULL REFERENCES projects(id),
       project_path TEXT NOT NULL,
       source_path TEXT NOT NULL,
+      source_format TEXT,
       started_at TEXT NOT NULL,
       ended_at TEXT,
       git_branch TEXT,
@@ -78,6 +79,9 @@ export function initDb(dbPath: string): Database {
     db.exec(`ALTER TABLE sessions ADD COLUMN is_subagent INTEGER NOT NULL DEFAULT 0`);
   } catch {
     // Column already exists — ignore
+  }
+  if (!db.query("SELECT 1 FROM pragma_table_info('sessions') WHERE name = 'source_format'").get()) {
+    db.exec("ALTER TABLE sessions ADD COLUMN source_format TEXT");
   }
 
   _db = db;

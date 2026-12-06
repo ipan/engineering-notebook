@@ -1,15 +1,31 @@
 import { Database } from "bun:sqlite";
+import { dirname } from "path";
+import type { SessionFormat } from "../../session-formats";
 import { inferAssistantDisplayName, inferUserDisplayName, renderConversation } from "./conversation";
 import { escapeHtml } from "./helpers";
 
-/**
- * Render a resume command footer with copy button and source path.
- */
-export function renderSessionFooter(sessionId: string, projectPath: string, sourcePath: string): string {
-  const isCodexSession = sourcePath.includes("/.codex/sessions/");
-  const resumeCmd = isCodexSession
-    ? `cd ${projectPath} && codex resume ${sessionId}`
-    : `cd ${projectPath} && claude --resume ${sessionId}`;
+function shellWord(value: string): string {
+  return /^[\w/.:=-]+$/.test(value) ? value : `'${value.replace(/'/g, "'\\''")}'`;
+}
+
+/** Render a resume command footer and source path. */
+export function renderSessionFooter(
+  sessionId: string, projectPath: string, sourcePath: string, sourceFormat?: SessionFormat | null,
+): string {
+  const id = shellWord(sessionId);
+  const project = shellWord(projectPath);
+  const source = shellWord(sourcePath);
+  const format = sourceFormat ?? (sourcePath.includes("/.codex/sessions/") ? "codex" : "claude");
+  let resumeCmd: string;
+  switch (format) {
+    case "pi": resumeCmd = `pi --session ${source}`; break;
+    case "omp": resumeCmd = `omp --resume ${source}`; break;
+    case "evener":
+      resumeCmd = `evener --dir ${project} --state-dir ${shellWord(dirname(dirname(sourcePath)))} --resume ${id}`;
+      break;
+    case "codex": resumeCmd = `cd ${project} && codex resume ${id}`; break;
+    case "claude": resumeCmd = `cd ${project} && claude --resume ${id}`; break;
+  }
   let html = `<div class="session-footer">`;
   html += `<div class="session-footer-resume">`;
   html += `<code>${escapeHtml(resumeCmd)}</code>`;
@@ -26,7 +42,7 @@ export function renderSessionFooter(sessionId: string, projectPath: string, sour
  */
 export function renderSessionDetail(db: Database, sessionId: string): string {
   const session = db.query(`
-    SELECT s.id, s.project_id, s.project_path, s.source_path, s.started_at, s.ended_at, s.git_branch,
+    SELECT s.id, s.project_id, s.project_path, s.source_path, s.source_format, s.started_at, s.ended_at, s.git_branch,
            s.message_count, p.display_name, c.conversation_markdown
     FROM sessions s
     JOIN projects p ON s.project_id = p.id
@@ -34,6 +50,7 @@ export function renderSessionDetail(db: Database, sessionId: string): string {
     WHERE s.id = ?
   `).get(sessionId) as {
     id: string; project_id: string; project_path: string; source_path: string;
+    source_format: SessionFormat | null;
     started_at: string; ended_at: string | null;
     git_branch: string | null; message_count: number; display_name: string;
     conversation_markdown: string | null;
@@ -55,13 +72,13 @@ export function renderSessionDetail(db: Database, sessionId: string): string {
     html += renderConversation(
       session.conversation_markdown,
       inferUserDisplayName(session.project_path),
-      inferAssistantDisplayName(session.source_path)
+      inferAssistantDisplayName(session.source_path, session.source_format)
     );
   } else {
     html += '<div class="empty-state">No conversation data.</div>';
   }
 
-  html += renderSessionFooter(sessionId, session.project_path, session.source_path);
+  html += renderSessionFooter(sessionId, session.project_path, session.source_path, session.source_format);
 
   return html;
 }

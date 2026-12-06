@@ -136,7 +136,7 @@ export function renderSettings(config: Config): string {
   // Source directories
   html += `<div class="settings-group">`;
   html += `<div class="settings-label">Source Directories</div>`;
-  html += `<div class="settings-help">Paths to scan for Claude Code or Codex session JSONL files (one per line).</div>`;
+  html += `<div class="settings-help">Paths to scan for Claude Code, Codex, Pi, omp, or Evener session files (one per line).</div>`;
   html += `<textarea class="settings-input" name="sources" rows="3">${escapeHtml(config.sources.join("\n"))}</textarea>`;
   html += `</div>`;
 

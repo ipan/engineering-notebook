@@ -1,5 +1,5 @@
-import { readdirSync, statSync } from "fs";
-import { join, relative } from "path";
+import { lstatSync, readdirSync, statSync } from "fs";
+import { basename, dirname, join, relative } from "path";
 import { Database } from "bun:sqlite";
 import { parseSession } from "./parser";
 
@@ -19,6 +19,9 @@ export function scanSources(
     });
 
   for (const source of sources) {
+    // Evener's project state also contains worktrees and nested job artifacts.
+    const evenerProjects = basename(source) === "projects" && basename(dirname(source)) === "evener";
+    const inspect = evenerProjects ? lstatSync : statSync;
     const stack = [source];
 
     while (stack.length > 0) {
@@ -34,8 +37,20 @@ export function scanSources(
         const fullPath = join(dir, entry);
         let stat;
         try {
-          stat = statSync(fullPath);
+          stat = inspect(fullPath);
         } catch {
+          continue;
+        }
+
+        if (evenerProjects) {
+          if (dir === source || dirname(dir) === source) {
+            if (stat.isDirectory() && (dir === source || entry === "sessions") &&
+                !isExcluded(entry) && !isExcluded(relative(source, fullPath))) {
+              stack.push(fullPath);
+            }
+          } else if (stat.isFile() && entry.endsWith(".transcript.jsonl")) {
+            files.push(fullPath);
+          }
           continue;
         }
 
@@ -46,7 +61,7 @@ export function scanSources(
           continue;
         }
 
-        if (entry.endsWith(".jsonl")) {
+        if (entry.endsWith(".jsonl") && !entry.endsWith(".api.jsonl") && !entry.endsWith(".log.jsonl")) {
           files.push(fullPath);
         }
       }
@@ -74,8 +89,8 @@ export function ingestSessions(
     ON CONFLICT(id) DO UPDATE SET path = excluded.path
   `);
   const insertSession = db.prepare(`
-    INSERT INTO sessions (id, parent_session_id, project_id, project_path, source_path, started_at, ended_at, git_branch, version, message_count, is_subagent, ingested_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+    INSERT INTO sessions (id, parent_session_id, project_id, project_path, source_path, source_format, started_at, ended_at, git_branch, version, message_count, is_subagent, ingested_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
   `);
   const insertConvo = db.prepare(`
     INSERT INTO conversations (session_id, conversation_markdown, extracted_at)
@@ -122,19 +137,19 @@ export function ingestSessions(
           session.projectPath,
           session.projectName
         );
-        const isSubagent = file.includes("/subagents/") ? 1 : 0;
         insertSession.run(
           session.sessionId,
           session.parentSessionId,
           projectId,
           session.projectPath,
           file,
+          session.sourceFormat,
           session.startedAt,
           session.endedAt,
           session.gitBranch,
           session.version,
           session.messageCount,
-          isSubagent
+          session.isSubagent ? 1 : 0
         );
         insertConvo.run(session.sessionId, session.toMarkdown());
       })();
