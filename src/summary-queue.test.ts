@@ -90,4 +90,13 @@ describe("summary queue revisions", () => {
     ]);
     expect(db.query("SELECT count(*) AS n FROM summary_jobs").get()).toEqual({ n: 0 });
   });
+
+  test("persists whether provider output summarized or skipped", async () => {
+    refreshSessionDays(db, "s", 5, true, 0);
+    await runNextSummary(db, defaultSummaryConfig, 60_000, async () => ({
+      result: { skipped: true, skipReason: "No substantive work" },
+      model: "test",
+    }));
+    expect(db.query("SELECT last_outcome FROM summary_jobs").get()).toEqual({ last_outcome: "skipped" });
+  });
 });

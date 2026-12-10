@@ -61,7 +61,7 @@ function recomputeGroup(db: Database, projectId: string, date: string, enqueue: 
   db.prepare(`INSERT INTO summary_jobs (project_id, date, desired_revision, processed_revision, due_at_ms, attempts, error, paused)
     VALUES (?, ?, ?, NULL, ?, 0, NULL, 0)
     ON CONFLICT(project_id, date) DO UPDATE SET desired_revision = excluded.desired_revision,
-      due_at_ms = excluded.due_at_ms, attempts = 0, error = NULL, paused = 0`)
+      due_at_ms = excluded.due_at_ms, attempts = 0, error = NULL, paused = 0, last_outcome = NULL`)
     .run(projectId, date, nextRevision, now + DEBOUNCE_MS);
 }
 
@@ -163,8 +163,8 @@ export async function runNextSummary(
       if (!current || current.desired_revision !== job.desired_revision) return;
       upsertJournalEntry(db, group, result, model);
       db.prepare(`UPDATE summary_jobs SET processed_revision = desired_revision, due_at_ms = ?,
-        attempts = 0, error = NULL, paused = 0 WHERE project_id = ? AND date = ?`)
-        .run(Number.MAX_SAFE_INTEGER, job.project_id, job.date);
+        attempts = 0, error = NULL, paused = 0, last_outcome = ? WHERE project_id = ? AND date = ?`)
+        .run(Number.MAX_SAFE_INTEGER, result.skipped ? "skipped" : "summarized", job.project_id, job.date);
     })();
   } catch (err) {
     const message = String(err);

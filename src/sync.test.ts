@@ -145,6 +145,7 @@ describe("SyncManager local scanning", () => {
       clock.advance(60_000);
       await manager.waitForWorker();
       expect(db.query("SELECT headline FROM journal_entries").get()).toEqual({ headline: "Fixed bug" });
+      expect(manager.getStatus().lastSummarizeStats).toEqual({ summarized: 1, skipped: 0, errors: 0 });
       manager.stopTimer();
   });
 });

@@ -248,10 +248,15 @@ export class SyncManager {
     let skipped = 0;
     const errors: string[] = [];
     try {
-      while (await runNextSummary(this.db, this.config, this.clock.now(), this.summaryGenerator)) {
-        const current = this.db.query(`SELECT headline, summary FROM journal_entries ORDER BY generated_at DESC LIMIT 1`)
-          .get() as { headline: string; summary: string } | null;
-        if (current?.headline && current.summary) summarized++;
+      while (true) {
+        const dueJob = this.db.query(`SELECT project_id, date FROM summary_jobs
+          WHERE paused = 0 AND processed_revision IS NOT desired_revision AND due_at_ms <= ?
+          ORDER BY due_at_ms LIMIT 1`).get(this.clock.now()) as { project_id: string; date: string } | null;
+        if (!dueJob || !await runNextSummary(this.db, this.config, this.clock.now(), this.summaryGenerator)) break;
+        const outcome = this.db.query(`SELECT last_outcome FROM summary_jobs WHERE project_id = ? AND date = ?`)
+          .get(dueJob.project_id, dueJob.date) as { last_outcome: string | null } | null;
+        if (outcome?.last_outcome === "summarized") summarized++;
+        if (outcome?.last_outcome === "skipped") skipped++;
         this.refreshQueueStatus();
       }
     } catch (err) {
