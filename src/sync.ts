@@ -4,7 +4,21 @@ import { homedir } from "os";
 import { Database } from "bun:sqlite";
 import type { RemoteSource, Config } from "./config";
 import { expandPath } from "./config";
-import { scanSources, ingestSessions } from "./ingest";
+import { scanAndIngest } from "./ingest";
+import { enqueueBackfill, refreshSessionDays, seedSessionDays, nextSummaryDue, runNextSummary, summaryQueueStatus } from "./summary-queue";
+import { generateSummary, groupSessionsByDateAndProject, type SummaryGenerator } from "./summarize";
+
+type Clock = {
+  now(): number;
+  setTimeout(callback: () => void, delay: number): unknown;
+  clearTimeout(timer: unknown): void;
+};
+
+const systemClock: Clock = {
+  now: () => Date.now(),
+  setTimeout: (callback, delay) => setTimeout(callback, delay),
+  clearTimeout: timer => clearTimeout(timer as ReturnType<typeof setTimeout>),
+};
 
 export type SyncResult = {
   name: string;
@@ -112,9 +126,12 @@ export type SyncStatus = {
   summarizeInProgress: boolean;
   lastRun: Date | null;
   lastResults: SyncResult[];
-  lastIngestStats: { ingested: number; skipped: number; errors: number } | null;
+  lastIngestStats: { ingested: number; skipped: number; errors: number; updated: number } | null;
   lastSummarizeRun: Date | null;
   lastSummarizeStats: SummarizeStats | null;
+  queuePending: number;
+  queueFailed: number;
+  summaryError: string | null;
 };
 
 export class SyncManager {
@@ -126,108 +143,166 @@ export class SyncManager {
     lastIngestStats: null,
     lastSummarizeRun: null,
     lastSummarizeStats: null,
+    queuePending: 0,
+    queueFailed: 0,
+    summaryError: null,
   };
   private timer: ReturnType<typeof setInterval> | null = null;
+  private summaryTimer: unknown | null = null;
+  private scanPromise: Promise<void> | null = null;
+  private workerPromise: Promise<void> | null = null;
   private config: Config;
   private db: Database;
+  private clock: Clock;
+  private summaryGenerator: SummaryGenerator = generateSummary;
 
-  constructor(config: Config, db: Database) {
+  constructor(config: Config, db: Database, clock: Clock = systemClock, summaryGenerator: SummaryGenerator = generateSummary) {
     this.config = config;
     this.db = db;
-  }
+    this.clock = clock;
+    this.summaryGenerator = summaryGenerator;
+    this.refreshQueueStatus();
 
+  }
   getStatus(): SyncStatus {
+    this.refreshQueueStatus();
     return { ...this.status };
   }
 
-  /** Run sync + ingest. No-op if already in progress. */
-  async runSync(): Promise<void> {
-    if (this.status.inProgress) return;
+  private refreshQueueStatus(): void {
+    const queue = summaryQueueStatus(this.db);
+    this.status.queuePending = queue.pending;
+    this.status.queueFailed = queue.failed;
+    this.status.summaryError = queue.error;
+  }
+
+  /** Run one local+remote scan; overlapping requests join the active scan. */
+  runSync(): Promise<void> {
+    if (this.scanPromise) return this.scanPromise;
+    this.scanPromise = this.performSync().finally(() => { this.scanPromise = null; });
+    return this.scanPromise;
+  }
+
+  private async performSync(): Promise<void> {
     this.status.inProgress = true;
     try {
-      const remoteSources =
-        this.config.remote_sources?.filter((s) => s.enabled) || [];
+      const remoteSources = this.config.remote_sources?.filter(source => source.enabled) || [];
       const results: SyncResult[] = [];
+      let cachedPaths: string[] = [];
       if (remoteSources.length > 0) {
-        const syncResult = await syncAllRemoteSources(remoteSources, (r) =>
-          results.push(r)
-        );
-        const sources = this.config.sources.map(expandPath);
-        sources.push(...syncResult.cachedPaths);
-        const files = scanSources(sources, this.config.exclude);
-        const ingestResult = ingestSessions(files, this.db, false);
-        this.status.lastIngestStats = {
-          ingested: ingestResult.ingested,
-          skipped: ingestResult.skipped,
-          errors: ingestResult.errors.length,
-        };
+        const syncResult = await syncAllRemoteSources(remoteSources, result => results.push(result));
+        cachedPaths = syncResult.cachedPaths;
       }
+      const sources = [...this.config.sources.map(expandPath), ...cachedPaths];
+      const result = scanAndIngest(this.db, sources, this.config.exclude, ({ sessionId }) =>
+        refreshSessionDays(this.db, sessionId, this.config.day_start_hour, true, this.clock.now())
+      );
+      this.status.lastIngestStats = {
+        ingested: result.added,
+        updated: result.updated,
+        skipped: result.unchanged,
+        errors: result.errors.length,
+      };
       this.status.lastResults = results;
       this.status.lastRun = new Date();
+      this.wakeSummaryWorker();
     } finally {
       this.status.inProgress = false;
     }
   }
 
-  /** Start the auto-sync timer. */
   startTimer(): void {
     this.stopTimer();
     const interval = this.config.auto_sync_interval;
-    if (interval > 0) {
-      this.timer = setInterval(() => this.runSync(), interval * 60 * 1000);
-    }
+    if (interval > 0) this.timer = setInterval(() => void this.runSync(), interval * 60 * 1000);
+    seedSessionDays(this.db, this.config.day_start_hour);
+    this.wakeSummaryWorker();
+    void this.runSync();
   }
 
   stopTimer(): void {
-    if (this.timer) {
-      clearInterval(this.timer);
-      this.timer = null;
-    }
+    if (this.timer) clearInterval(this.timer);
+    this.clock.clearTimeout(this.summaryTimer);
+    this.timer = null;
+    this.summaryTimer = null;
   }
 
-  /** Run summarization for unsummarized session groups. No-op if already running. */
-  async runSummarize(): Promise<void> {
-    if (this.status.summarizeInProgress) return;
+  private wakeSummaryWorker(): void {
+    this.clock.clearTimeout(this.summaryTimer);
+    this.summaryTimer = null;
+    if (this.workerPromise) return;
+    const due = nextSummaryDue(this.db);
+    if (due === null) return;
+    this.summaryTimer = this.clock.setTimeout(() => {
+      this.summaryTimer = null;
+      this.workerPromise = this.drainSummaryQueue().finally(() => {
+        this.workerPromise = null;
+        this.wakeSummaryWorker();
+      });
+    }, Math.max(0, due - this.clock.now()));
+  }
+
+  private async drainSummaryQueue(): Promise<void> {
     this.status.summarizeInProgress = true;
+    let summarized = 0;
+    let skipped = 0;
+    const errors: string[] = [];
     try {
-      const { summarizeAll } = await import("./summarize");
-      const result = await summarizeAll(
-        this.db,
-        undefined,
-        undefined,
-        undefined,
-        this.config.day_start_hour,
-        this.config
-      );
-      this.status.lastSummarizeStats = {
-        summarized: result.summarized,
-        skipped: result.skipped,
-        errors: result.errors.length,
-      };
-      this.status.lastSummarizeRun = new Date();
+      while (await runNextSummary(this.db, this.config, this.clock.now(), this.summaryGenerator)) {
+        const current = this.db.query(`SELECT headline, summary FROM journal_entries ORDER BY generated_at DESC LIMIT 1`)
+          .get() as { headline: string; summary: string } | null;
+        if (current?.headline && current.summary) summarized++;
+        this.refreshQueueStatus();
+      }
+    } catch (err) {
+      this.status.summaryError = String(err);
+      errors.push(String(err));
     } finally {
       this.status.summarizeInProgress = false;
+      this.status.lastSummarizeRun = new Date();
+      this.status.lastSummarizeStats = { summarized, skipped, errors: errors.length };
+      this.refreshQueueStatus();
     }
   }
 
-  /** Summarize a single project+date on demand. Returns the new journal entry ID or null if skipped. */
-  async summarizeGroup(projectId: string, date: string): Promise<number | null> {
-    const { groupSessionsByDateAndProject, summarizeGroup } = await import("./summarize");
-    const groups = groupSessionsByDateAndProject(
-      this.db, date, projectId, this.config.day_start_hour
-    );
-    if (groups.length === 0) return null;
-    const result = await summarizeGroup(groups[0]!, this.db, this.config);
-    if (result.skipped) return null;
-    const row = this.db.query(
-      `SELECT id FROM journal_entries WHERE project_id = ? AND date = ?`
-    ).get(projectId, date) as { id: number } | null;
-    return row?.id ?? null;
+  /** Queue all currently unsummarized groups as an explicit history backfill. */
+  runSummarize(): void {
+    enqueueBackfill(this.db, this.clock.now());
+    this.wakeSummaryWorker();
   }
 
-  /** Reload config (called after settings save). */
+  retrySummaries(): void {
+    this.db.prepare(`UPDATE summary_jobs SET paused = 0, attempts = 0, error = NULL, due_at_ms = ?`).run(this.clock.now());
+    this.status.summaryError = null;
+    this.wakeSummaryWorker();
+  }
+
+  async waitForWorker(): Promise<void> {
+    await this.workerPromise;
+  }
+
+  async summarizeGroup(projectId: string, date: string): Promise<number | null> {
+    const { groupSessionsByDateAndProject } = await import("./summarize");
+    const groups = groupSessionsByDateAndProject(this.db, date, projectId, this.config.day_start_hour);
+    if (!groups.length) return null;
+    for (const sessionId of groups[0]!.sessionIds) {
+      refreshSessionDays(this.db, sessionId, this.config.day_start_hour, true);
+    }
+    this.wakeSummaryWorker();
+    return null;
+  }
+
   updateConfig(config: Config): void {
     this.config = config;
-    this.startTimer();
+    this.stopTimer();
+    const interval = this.config.auto_sync_interval;
+    if (interval > 0) this.timer = setInterval(() => void this.runSync(), interval * 60 * 1000);
+    seedSessionDays(this.db, this.config.day_start_hour);
+    this.wakeSummaryWorker();
+  }
+
+  async waitForIdle(): Promise<void> {
+    await this.scanPromise;
+    await this.workerPromise;
   }
 }

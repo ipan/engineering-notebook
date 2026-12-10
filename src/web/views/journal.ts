@@ -35,7 +35,7 @@ export function renderJournalDateIndex(db: Database, selectedDate?: string): str
   `).all() as DateProjectsRow[];
 
   if (rows.length === 0) {
-    return '<div class="empty-state">No journal entries yet.<br>Run <code>notebook summarize</code> to generate them.</div>';
+    return '<div class="empty-state">No journal entries yet.<br>Open <a href="/settings">Settings</a> and choose <strong>Scan Now</strong> to import sessions.</div>';
   }
 
   const dates = rows.map(r => r.date);

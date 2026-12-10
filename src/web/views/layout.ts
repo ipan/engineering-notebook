@@ -55,7 +55,7 @@ export function renderLayout(title: string, content: LayoutContent): string {
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>${escapeHtml(title)}</title>
-  <script src="https://unpkg.com/htmx.org@2.0.4"></script>
+  <script src="/assets/htmx.min.js"></script>
   <style>
     :root {
       --bg: #fafaf9;

@@ -41,7 +41,7 @@ export function renderRemoteSourceCard(
 }
 
 export function renderSyncStatus(status: SyncStatus): string {
-  const polling = status.inProgress || status.summarizeInProgress;
+  const polling = status.inProgress || status.summarizeInProgress || status.queuePending > 0;
   const trigger = polling ? `hx-trigger="load, every 5s"` : `hx-trigger="load"`;
 
   if (!status.lastRun && !status.inProgress && !status.summarizeInProgress) {
@@ -99,6 +99,9 @@ export function renderSyncStatus(status: SyncStatus): string {
       html += `<div class="sync-stats">Summarized: ${s.summarized}, Skipped: ${s.skipped}, Errors: ${s.errors}</div>`;
     }
   }
+  if (status.queuePending > 0) html += `<div class="sync-stats">Summary queue: ${status.queuePending} pending</div>`;
+  if (status.queueFailed > 0) html += `<div class="sync-result-error">${status.queueFailed} failed; use Retry Failed Summaries</div>`;
+  if (status.summaryError) html += `<div class="sync-result-error">${escapeHtml(status.summaryError)}</div>`;
 
   html += `</div>`;
   return html;
@@ -125,6 +128,20 @@ export function renderSettings(config: Config): string {
   html += `<div class="settings-help">Additional context sent to the LLM when generating summaries. E.g., "Focus on architectural decisions" or "Include commit hashes".</div>`;
   html += `<textarea class="settings-input" name="summary_instructions" rows="4">${escapeHtml(config.summary_instructions)}</textarea>`;
   html += `</div>`;
+
+  html += `<div class="settings-group">
+    <div class="settings-label">Summary Provider</div>
+    <select class="settings-input" name="summary_provider">
+      <option value="codex"${config.summary_provider === "codex" ? " selected" : ""}>Codex (ChatGPT sign-in)</option>
+      <option value="claude"${config.summary_provider === "claude" ? " selected" : ""}>Claude</option>
+    </select>
+    <label>Model <input class="settings-input" name="summary_model" value="${escapeHtml(config.summary_model)}"></label>
+    <label>Reasoning effort <select class="settings-input" name="summary_reasoning_effort">
+      ${(["none", "minimal", "low", "medium", "high", "xhigh"] as const).map(value =>
+        `<option value="${value}"${config.summary_reasoning_effort === value ? " selected" : ""}>${value}</option>`
+      ).join("")}
+    </select></label>
+  </div>`;
 
   // Day start hour
   html += `<div class="settings-group">`;
@@ -169,8 +186,9 @@ export function renderSettings(config: Config): string {
   html += `<span style="font-size: 12px; color: var(--text-faint);">minutes</span>`;
   html += `</div>`;
   html += `<div style="display: flex; gap: 8px;">`;
-  html += `<button type="button" class="settings-btn-secondary" hx-post="/api/sync" hx-target="#sync-status" hx-swap="innerHTML">Sync Now</button>`;
-  html += `<button type="button" class="settings-btn-secondary" hx-post="/api/summarize" hx-target="#sync-status" hx-swap="innerHTML">Summarize All</button>`;
+  html += `<button type="button" class="settings-btn-secondary" hx-post="/api/sync" hx-target="#sync-status" hx-swap="innerHTML">Scan Now</button>`;
+  html += `<button type="button" class="settings-btn-secondary" hx-post="/api/summarize/backfill" hx-target="#sync-status" hx-swap="innerHTML">Backfill History</button>`;
+  html += `<button type="button" class="settings-btn-secondary" hx-post="/api/summarize/retry" hx-target="#sync-status" hx-swap="innerHTML">Retry Failed Summaries</button>`;
   html += `</div>`;
   html += `<div id="sync-status" style="margin-top: 12px;">`;
   html += `<div hx-get="/api/sync/status" hx-trigger="load" hx-swap="outerHTML"></div>`;

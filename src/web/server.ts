@@ -1,4 +1,5 @@
 import { Hono } from "hono";
+import htmxSource from "./assets/htmx.min.js" with { type: "text" };
 import { Database } from "bun:sqlite";
 import { renderLayout } from "./views/layout";
 import { renderJournalPage, renderJournalEntries, renderEntryConversations, renderJournalDateIndex } from "./views/journal";
@@ -8,16 +9,35 @@ import { renderSettings, renderRemoteSourceCard, renderSyncStatus } from "./view
 import { renderSessionDetail } from "./views/session";
 import { renderCalendarPage, renderIcalFeed, weekMonday } from "./views/calendar";
 import { escapeHtml } from "./views/helpers";
-import { loadConfig, saveConfig, resolveConfigPath, type RemoteSource } from "../config";
+import { loadConfig, saveConfig, resolveConfigPath, type Config, type RemoteSource } from "../config";
 import type { SyncManager } from "../sync";
 
 export function createApp(db: Database, syncManager: SyncManager, configPath = resolveConfigPath()): Hono {
   const app = new Hono();
 
+  app.use("*", async (c, next) => {
+    const authority = c.req.header("Host");
+    const host = authority?.replace(/:\d+$/, "").replace(/^\[|\]$/g, "").toLowerCase();
+    if (host && !["localhost", "127.0.0.1", "::1"].includes(host)) return c.text("Local access only", 403);
+    const origin = c.req.header("Origin");
+    if (origin) {
+      try {
+        if (new URL(origin).host !== authority) return c.text("Cross-origin request denied", 403);
+      } catch {
+        return c.text("Invalid Origin", 403);
+      }
+    }
+    await next();
+  });
+
   // ──────────────────────────────────────────
   // Full-page routes
   // ──────────────────────────────────────────
 
+
+  app.get("/assets/htmx.min.js", () => new Response(htmxSource as unknown as string, {
+    headers: { "Content-Type": "text/javascript; charset=utf-8", "Cache-Control": "public, max-age=31536000, immutable" },
+  }));
   // Journal (default landing page)
   app.get("/", (c) => {
     const date = c.req.query("date");
@@ -132,6 +152,15 @@ export function createApp(db: Database, syncManager: SyncManager, configPath = r
     const config = loadConfig(configPath);
 
     config.summary_instructions = (body.summary_instructions as string) || "";
+
+    if (body.summary_provider === "codex" || body.summary_provider === "claude") {
+      config.summary_provider = body.summary_provider;
+    }
+    if (typeof body.summary_model === "string") config.summary_model = body.summary_model.trim();
+    const effort = body.summary_reasoning_effort;
+    if (["none", "minimal", "low", "medium", "high", "xhigh"].includes(String(effort))) {
+      config.summary_reasoning_effort = effort as Config["summary_reasoning_effort"];
+    }
     const dayStart = parseInt((body.day_start_hour as string) || "5", 10);
     config.day_start_hour = isNaN(dayStart) ? 5 : Math.max(0, Math.min(23, dayStart));
     config.sources = ((body.sources as string) || "").split("\n").map(s => s.trim()).filter(Boolean);
@@ -197,47 +226,20 @@ export function createApp(db: Database, syncManager: SyncManager, configPath = r
     return c.redirect(`/projects/${encodeURIComponent(projectId)}`);
   });
 
-  // Projects: on-demand summarize a single project+date
-  app.get("/api/projects/summarize", async (c) => {
-    const projectId = c.req.query("project");
-    const date = c.req.query("date");
-    if (!projectId || !date) return c.text("Missing project or date", 400);
-
-    try {
-      const entryId = await syncManager.summarizeGroup(projectId, date);
-      if (entryId) {
-        // Fetch the newly created entry and render it as a card
-        const entry = db.query(`
-          SELECT id, date, headline, summary, topics, session_ids, open_questions
-          FROM journal_entries WHERE id = ?
-        `).get(entryId) as { id: number; date: string; headline: string; summary: string; topics: string; session_ids: string; open_questions: string } | null;
-        if (entry) {
-          const { renderEntryCard } = await import("./views/projects");
-          return c.html(renderEntryCard(entry, projectId, false));
-        }
-      }
-      // Skipped or no groups — show a muted card
-      return c.html(`<div class="entry-card" style="opacity: 0.5;">
-        <div class="entry-label">${date}</div>
-        <div class="entry-summary" style="color: var(--text-ghost); font-style: italic;">No journal-worthy sessions on this date.</div>
-      </div>`);
-    } catch (err) {
-      return c.html(`<div class="entry-card" style="opacity: 0.5;">
-        <div class="entry-label">${date}</div>
-        <div class="entry-summary" style="color: #b91c1c; font-style: italic;">Summary failed: ${escapeHtml(String(err))}</div>
-      </div>`);
-    }
-  });
 
   // Sync: trigger sync+ingest
   app.post("/api/sync", (c) => {
-    syncManager.runSync();
+    void syncManager.runSync();
     return c.html(renderSyncStatus(syncManager.getStatus()));
   });
 
-  // Summarize: trigger bulk summarization
-  app.post("/api/summarize", (c) => {
+  app.post("/api/summarize/backfill", (c) => {
     syncManager.runSummarize();
+    return c.html(renderSyncStatus(syncManager.getStatus()));
+  });
+
+  app.post("/api/summarize/retry", (c) => {
+    syncManager.retrySummaries();
     return c.html(renderSyncStatus(syncManager.getStatus()));
   });
 

@@ -92,10 +92,10 @@ export function renderEntryCard(entry: ProjectEntryRow, projectId: string, isSel
 }
 
 /** Render a suspense placeholder for an unsummarized date group */
-function renderUnsummarizedPlaceholder(projectId: string, date: string, sessionCount: number): string {
-  return `<div class="entry-card entry-card-pending" hx-get="/api/projects/summarize?project=${encodeURIComponent(projectId)}&date=${encodeURIComponent(date)}" hx-trigger="revealed" hx-swap="outerHTML" hx-request='{"timeout": 120000}'>
+function renderUnsummarizedPlaceholder(date: string, sessionCount: number): string {
+  return `<div class="entry-card entry-card-pending">
     <div class="entry-label">${formatDateShort(date)}</div>
-    <div class="entry-summary" style="color: var(--text-ghost); font-style: italic;">Generating summary\u2026 (${sessionCount} session${sessionCount !== 1 ? "s" : ""})</div>
+    <div class="entry-summary" style="color: var(--text-ghost); font-style: italic;">Summary queued (${sessionCount} session${sessionCount !== 1 ? "s" : ""})</div>
   </div>`;
 }
 
@@ -157,7 +157,7 @@ export function renderProjectTimeline(db: Database, projectId: string, selectedE
         }
       } else {
         const count = unsummarizedByDate.get(date) || 0;
-        html += renderUnsummarizedPlaceholder(projectId, date, count);
+        html += renderUnsummarizedPlaceholder(date, count);
       }
     }
   }

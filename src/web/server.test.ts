@@ -30,8 +30,9 @@ describe("server", () => {
     app = createApp(db, syncManager, configPath);
   });
 
-  afterEach(() => {
+  afterEach(async () => {
     syncManager.stopTimer();
+    await syncManager.waitForIdle();
     closeDb();
     rmSync(tempDir, { recursive: true, force: true });
   });
@@ -141,8 +142,39 @@ describe("server", () => {
       const saved = loadConfig(configPath);
       expect(saved.auto_sync_interval).toBe(30);
     });
+
+    test("saves summary provider, model, and reasoning effort", async () => {
+      const res = await app.request("/settings", {
+        method: "POST",
+        body: settingsForm({
+          summary_provider: "codex",
+          summary_model: "gpt-test",
+          summary_reasoning_effort: "high",
+        }),
+        headers: { Host: "localhost", Origin: "http://localhost" },
+      });
+      expect(res.status).toBe(302);
+      const saved = loadConfig(configPath);
+      expect([saved.summary_provider, saved.summary_model, saved.summary_reasoning_effort]).toEqual(["codex", "gpt-test", "high"]);
+    });
   });
 
+
+  test("rejects non-local hosts and cross-origin writes", async () => {
+    const hostRejected = await app.request("/", { headers: { Host: "example.invalid" } });
+    const originRejected = await app.request("/api/sync", {
+      method: "POST",
+      headers: { Host: "localhost", Origin: "https://example.invalid" },
+    });
+    expect(hostRejected.status).toBe(403);
+    expect(originRejected.status).toBe(403);
+  });
+
+  test("project reads render without invoking on-demand summarization", async () => {
+    const response = await app.request("/projects?project=unknown");
+    expect(response.status).toBe(200);
+    expect(await response.text()).not.toContain("hx-get=\"/api/projects/summarize");
+  });
   describe("sync API routes", () => {
     test("GET /api/sync/status returns status HTML", async () => {
       const res = await app.request("/api/sync/status");

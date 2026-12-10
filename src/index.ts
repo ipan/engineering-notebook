@@ -4,7 +4,7 @@ import { loadConfig, expandPath } from "./config";
 import { initDb, closeDb } from "./db";
 import { scanSources, ingestSessions } from "./ingest";
 
-const command = process.argv[2];
+const command = process.argv[2] && !process.argv[2]!.startsWith("-") ? process.argv[2] : "serve";
 
 switch (command) {
   case "ingest": {
@@ -105,11 +105,19 @@ switch (command) {
       return portIdx !== -1 ? parseInt(process.argv[portIdx + 1]!) : config.port;
     })();
 
-    console.log(`Engineering Notebook running at http://localhost:${port}`);
-    Bun.serve({
+    const url = `http://127.0.0.1:${port}`;
+    const server = Bun.serve({
       fetch: app.fetch,
       port,
+      hostname: "127.0.0.1",
     });
+    console.log(`Engineering Notebook running at ${server.url}`);
+    if (!process.argv.includes("--no-open")) {
+      const opener = process.platform === "darwin" ? "open"
+        : process.platform === "win32" ? "cmd" : "xdg-open";
+      const args = process.platform === "win32" ? ["/c", "start", "", url] : [url];
+      Bun.spawn([opener, ...args], { stdout: "ignore", stderr: "ignore" });
+    }
     break;
   }
   case "config":
