@@ -1,5 +1,6 @@
 import { describe, test, expect, beforeEach, afterEach } from "bun:test";
-import { scanSources, ingestSessions } from "./ingest";
+import * as ingestion from "./ingest";
+const { scanSources, ingestSessions } = ingestion;
 import { initDb, closeDb } from "./db";
 import { mkdtempSync, rmSync, mkdirSync, writeFileSync, copyFileSync, symlinkSync } from "fs";
 import { join } from "path";
@@ -66,6 +67,27 @@ describe("ingestSessions", () => {
   afterEach(() => {
     closeDb();
     rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  test("updates an appended session without replacing its identity", () => {
+    const scan = Reflect.get(ingestion, "scanAndIngest");
+    expect(typeof scan).toBe("function");
+    const file = join(tempDir, "live.jsonl");
+    const timestamp = "2026-12-09T12:00:00Z";
+    const header = { type: "session", version: 3, id: "live", cwd: "/work/live", timestamp };
+    const root = { type: "message", id: "a", parentId: null, timestamp, message: { role: "user", content: "Investigate failure" } };
+    const reply = { type: "message", id: "b", parentId: "a", timestamp, message: { role: "assistant", content: "Fixed timeout" } };
+    const changed: string[] = [];
+    const run = () => scan(db, [tempDir], [], ({ sessionId }: { sessionId: string }) => changed.push(sessionId));
+    writeFileSync(file, [header, root].map(row => JSON.stringify(row)).join("\n"));
+    expect(run()).toEqual({ added: 1, updated: 0, unchanged: 0, errors: [] });
+    expect(run()).toEqual({ added: 0, updated: 0, unchanged: 1, errors: [] });
+    writeFileSync(file, "\n" + JSON.stringify(reply), { flag: "a" });
+    expect(run()).toEqual({ added: 0, updated: 1, unchanged: 0, errors: [] });
+    expect(changed).toEqual(["live", "live"]);
+    expect(db.query("SELECT conversation_markdown FROM conversations").all()).toEqual([
+      { conversation_markdown: expect.stringContaining("Fixed timeout") },
+    ]);
   });
 
   test.each(["pi", "omp"] as const)("ingests only the active %s branch", (format) => {

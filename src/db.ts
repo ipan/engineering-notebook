@@ -67,6 +67,37 @@ export function initDb(dbPath: string): Database {
     CREATE INDEX IF NOT EXISTS idx_journal_date ON journal_entries(date);
     CREATE INDEX IF NOT EXISTS idx_journal_project ON journal_entries(project_id);
     CREATE INDEX IF NOT EXISTS idx_sessions_source ON sessions(source_path);
+
+    CREATE TABLE IF NOT EXISTS ingest_checkpoints (
+      source_path TEXT PRIMARY KEY,
+      device TEXT NOT NULL,
+      inode TEXT NOT NULL,
+      size INTEGER NOT NULL,
+      mtime_ms REAL NOT NULL,
+      ctime_ms REAL NOT NULL,
+      parser_revision INTEGER NOT NULL,
+      session_id TEXT
+    );
+
+    CREATE TABLE IF NOT EXISTS session_day_contributions (
+      session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+      project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+      date TEXT NOT NULL,
+      conversation TEXT NOT NULL,
+      PRIMARY KEY (session_id, date)
+    );
+
+    CREATE TABLE IF NOT EXISTS summary_jobs (
+      project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+      date TEXT NOT NULL,
+      desired_revision TEXT NOT NULL,
+      processed_revision TEXT,
+      due_at_ms INTEGER NOT NULL,
+      attempts INTEGER NOT NULL DEFAULT 0,
+      error TEXT,
+      paused INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY (project_id, date)
+    );
   `);
 
   // Migrations
