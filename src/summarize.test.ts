@@ -1,5 +1,5 @@
 import { describe, test, expect, beforeEach, afterEach } from "bun:test";
-import { groupSessionsByDateAndProject, buildSummaryPrompt, parseSummaryResponse, logicalDate, splitConversationByDay } from "./summarize";
+import { groupSessionsByDateAndProject, buildSummaryPrompt, parseSummaryResponse, logicalDate, splitConversationByDay, summarizeAll } from "./summarize";
 import { initDb, closeDb } from "./db";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "fs";
 import { join } from "path";
@@ -43,11 +43,12 @@ describe("summarize", () => {
     ["empty-summary", "Summarized: 0, Skipped: 0, Errors: 1", null],
     ["empty-skip-reason", "Summarized: 0, Skipped: 0, Errors: 1", null],
     ["invalid-topics", "Summarized: 0, Skipped: 0, Errors: 1", null],
-  ] as const)("Codex CLI handles %s with the configured model and reasoning effort", async (mode, counts, entry) => {
+  ] as const)("summarizeAll handles Codex %s with the configured model and reasoning effort", async (mode, counts, entry) => {
     const configDir = join(tempDir, ".config", "engineering-notebook");
     mkdirSync(configDir, { recursive: true });
     writeFileSync(join(configDir, "config.json"), JSON.stringify({
       db_path: join(tempDir, "test.db"),
+      summary_provider: "codex",
       summary_model: "test-model",
       summary_reasoning_effort: "high",
     }));
@@ -68,7 +69,17 @@ case "$NOTEBOOK_TEST_MODE" in
   *) echo '{"skipped":false,"skipReason":"","headline":"Fixed the bug","summary":"I fixed the bug.","topics":["bugfix"],"openQuestions":["Verify rollout"]}';;
 esac
 `, { mode: 0o755 });
-    const proc = Bun.spawn([process.execPath, join(import.meta.dir, "index.ts"), "summarize", "--all"], {
+    const runner = join(tempDir, "summarize-runner.ts");
+    writeFileSync(runner, `
+import { loadConfig } from ${JSON.stringify(join(import.meta.dir, "config.ts"))};
+import { initDb, closeDb } from ${JSON.stringify(join(import.meta.dir, "db.ts"))};
+import { summarizeAll } from ${JSON.stringify(join(import.meta.dir, "summarize.ts"))};
+const config = loadConfig();
+const db = initDb(config.db_path);
+console.log(JSON.stringify(await summarizeAll(db, undefined, undefined, undefined, 5, config)));
+closeDb();
+`);
+    const proc = Bun.spawn([process.execPath, runner], {
       env: {
         ...process.env,
         HOME: tempDir,
@@ -79,11 +90,14 @@ esac
       stdout: "pipe",
       stderr: "pipe",
     });
-    const [stdout, stderr] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-    expect(stdout).toContain(counts);
-    if (mode === "error") expect(stderr).toContain("Not logged in");
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect(exitCode).toBe(0);
+    expect(stderr).toBe("");
+    const result = JSON.parse(stdout) as Awaited<ReturnType<typeof summarizeAll>>;
+    expect(`Summarized: ${result.summarized}, Skipped: ${result.skipped}, Errors: ${result.errors.length}`).toContain(counts);
+    if (mode === "error") expect(result.errors[0]).toContain("Not logged in");
     if (mode !== "summary" && mode !== "skip" && mode !== "error") {
-      expect(stderr).toContain("Codex returned an invalid summary");
+      expect(result.errors[0]).toContain("Codex returned an invalid summary");
     }
     expect(db.query("SELECT headline, model_used FROM journal_entries").get()).toEqual(entry);
     if (mode === "summary") {
