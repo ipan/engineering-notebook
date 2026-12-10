@@ -16,6 +16,7 @@
     "test": "bun test",
     "typecheck": "bun --bun node_modules/.bin/tsc --noEmit",
     "check": "bun test && bun run typecheck",
+    "build": "mkdir -p dist && bun build --compile src/index.ts --outfile dist/engineering-notebook",
     "prepare": "git config core.hooksPath .githooks"
   },
   "devDependencies": {
@@ -28,6 +29,7 @@
     "@anthropic-ai/claude-agent-sdk": "^0.2.50",
     "@anthropic-ai/sdk": "^0.78.0",
     "@hono/node-server": "^1.19.9",
-    "hono": "^4.12.1"
+    "hono": "^4.12.1",
+    "htmx.org": "2.0.4"
   }
 }
