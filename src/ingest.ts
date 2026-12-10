@@ -1,7 +1,7 @@
 import { lstatSync, readdirSync, statSync } from "fs";
 import { basename, dirname, isAbsolute, join, normalize, relative, resolve } from "path";
 import { Database } from "bun:sqlite";
-import { parseSession } from "./parser";
+import { parseSession, type ParsedSession } from "./parser";
 
 /** Scan source directories for .jsonl session files, applying exclude patterns */
 export function scanSources(
@@ -21,7 +21,6 @@ export function scanSources(
   for (const source of sources) {
     // Evener's project state also contains worktrees and nested job artifacts.
     const evenerProjects = basename(source) === "projects" && basename(dirname(source)) === "evener";
-    const inspect = evenerProjects ? lstatSync : statSync;
     const stack = [source];
 
     while (stack.length > 0) {
@@ -37,7 +36,7 @@ export function scanSources(
         const fullPath = join(dir, entry);
         let stat;
         try {
-          stat = inspect(fullPath);
+          stat = lstatSync(fullPath);
         } catch {
           continue;
         }
@@ -172,7 +171,7 @@ export function ingestSessions(
   return { ingested, skipped, errors };
 
 }
-export type SessionChange = { sessionId: string };
+export type SessionChange = { sessionId: string; added: boolean };
 export type ScanStats = { added: number; updated: number; unchanged: number; errors: string[] };
 
 const PARSER_REVISION = 1;
@@ -207,13 +206,15 @@ export function scanAndIngest(
   sources: string[],
   exclude: string[],
   onChange: (change: SessionChange) => void,
+  parse: (sourcePath: string) => ParsedSession = parseSession,
 ): ScanStats {
   const stats: ScanStats = { added: 0, updated: 0, unchanged: 0, errors: [] };
+  let projectsChanged = false;
   const cached = db.query(
-    "SELECT device, inode, size, mtime_ms, ctime_ms, parser_revision FROM ingest_checkpoints WHERE source_path = ?"
+    "SELECT device, inode, size, mtime_ms AS mtimeMs, ctime_ms AS ctimeMs, parser_revision FROM ingest_checkpoints WHERE source_path = ?"
   );
   const oldSession = db.query(
-    `SELECT s.id, s.source_path, c.conversation_markdown
+    `SELECT s.id, s.source_path, s.message_count, c.conversation_markdown
      FROM sessions s LEFT JOIN conversations c ON c.session_id = s.id WHERE s.id = ?`
   );
   const writeCheckpoint = db.prepare(`
@@ -259,7 +260,7 @@ export function scanAndIngest(
         continue;
       }
 
-      const session = parseSession(sourcePath);
+      const session = parse(sourcePath);
       const after = fileIdentity(sourcePath);
       if (!sameIdentity(before, after)) {
         stats.errors.push(`${sourcePath}: file changed during read; will retry next scan`);
@@ -267,17 +268,19 @@ export function scanAndIngest(
       }
 
       db.transaction(() => {
-        if (session.messageCount > 0) {
-          const existing = oldSession.get(session.sessionId) as {
-            id: string; source_path: string; conversation_markdown: string | null;
-          } | null;
-          const markdown = session.toMarkdown();
+        const existing = oldSession.get(session.sessionId) as {
+          id: string; source_path: string; message_count: number; conversation_markdown: string | null;
+        } | null;
+        const hasProjection = session.messageCount > 0 || (session.emptyActiveBranch && existing !== null);
+        if (hasProjection) {
+          const markdown = session.messageCount > 0 ? session.toMarkdown() : "";
+          const added = !existing;
           // A duplicate representation must not replace the first imported source.
-          if (!existing || normalize(existing.source_path) === sourcePath) {
-            const added = !existing;
+          if (!existing || resolve(existing.source_path) === sourcePath) {
             const changed = !existing || existing.conversation_markdown !== markdown ||
-              existing.source_path !== sourcePath;
+              existing.source_path !== sourcePath || existing.message_count !== session.messageCount;
             if (changed) {
+              projectsChanged = true;
               insertProject.run(session.projectName, session.projectPath, session.projectName);
               upsertSession.run(
                 session.sessionId, session.parentSessionId, session.projectName, session.projectPath,
@@ -285,7 +288,7 @@ export function scanAndIngest(
                 session.gitBranch, session.version, session.messageCount, session.isSubagent ? 1 : 0,
               );
               upsertConversation.run(session.sessionId, markdown);
-              onChange({ sessionId: session.sessionId });
+              onChange({ sessionId: session.sessionId, added });
               if (added) stats.added++;
               else stats.updated++;
             } else {
@@ -299,7 +302,7 @@ export function scanAndIngest(
         }
         writeCheckpoint.run(
           sourcePath, after.device, after.inode, after.size, after.mtimeMs, after.ctimeMs,
-          PARSER_REVISION, session.messageCount > 0 ? session.sessionId : null,
+          PARSER_REVISION, hasProjection ? session.sessionId : null,
         );
       })();
     } catch (err) {
@@ -307,11 +310,13 @@ export function scanAndIngest(
     }
   }
 
-  db.exec(`
-    UPDATE projects SET
-      first_session_at = (SELECT MIN(started_at) FROM sessions WHERE sessions.project_id = projects.id),
-      last_session_at = (SELECT MAX(started_at) FROM sessions WHERE sessions.project_id = projects.id),
-      session_count = (SELECT COUNT(*) FROM sessions WHERE sessions.project_id = projects.id)
-  `);
+  if (projectsChanged) {
+    db.exec(`
+      UPDATE projects SET
+        first_session_at = (SELECT MIN(started_at) FROM sessions WHERE sessions.project_id = projects.id),
+        last_session_at = (SELECT MAX(started_at) FROM sessions WHERE sessions.project_id = projects.id),
+        session_count = (SELECT COUNT(*) FROM sessions WHERE sessions.project_id = projects.id)
+    `);
+  }
   return stats;
 }

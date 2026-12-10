@@ -5,8 +5,8 @@ import { Database } from "bun:sqlite";
 import type { RemoteSource, Config } from "./config";
 import { expandPath } from "./config";
 import { scanAndIngest } from "./ingest";
-import { enqueueBackfill, refreshSessionDays, seedSessionDays, nextSummaryDue, runNextSummary, summaryQueueStatus } from "./summary-queue";
-import { generateSummary, groupSessionsByDateAndProject, type SummaryGenerator } from "./summarize";
+import { enqueueBackfill, refreshSessionDays, seedSessionDays, updatePendingSummarySettings, summarySettingsRevision, nextSummaryDue, runNextSummary, summaryQueueStatus } from "./summary-queue";
+import { generateSummary, groupSessionsByDateAndProject, logicalDate, type SummaryGenerator } from "./summarize";
 
 type Clock = {
   now(): number;
@@ -63,19 +63,20 @@ export function buildRsyncCommand(
 export async function syncRemoteSource(
   source: RemoteSource
 ): Promise<SyncResult> {
-  const dest = cacheDir(source.name);
-  mkdirSync(dest, { recursive: true });
-
-  const args = buildRsyncCommand(source, dest);
-  const proc = Bun.spawn(args, { stdout: "pipe", stderr: "pipe" });
-  const exitCode = await proc.exited;
-
-  if (exitCode !== 0) {
-    const stderr = await new Response(proc.stderr).text();
-    return { name: source.name, success: false, error: stderr.trim() };
+  try {
+    const dest = cacheDir(source.name);
+    mkdirSync(dest, { recursive: true });
+    const proc = Bun.spawn(buildRsyncCommand(source, dest), {
+      stdout: "pipe",
+      stderr: "pipe",
+      signal: AbortSignal.timeout(30_000),
+    });
+    const [exitCode, stderr] = await Promise.all([proc.exited, new Response(proc.stderr).text()]);
+    if (exitCode !== 0) return { name: source.name, success: false, error: stderr.trim() || `rsync exited with code ${exitCode}` };
+    return { name: source.name, success: true, cachedPath: dest };
+  } catch (err) {
+    return { name: source.name, success: false, error: String(err) };
   }
-
-  return { name: source.name, success: true, cachedPath: dest };
 }
 
 /** Sync all enabled remote sources. Returns cache paths for successful syncs. */
@@ -155,12 +156,20 @@ export class SyncManager {
   private db: Database;
   private clock: Clock;
   private summaryGenerator: SummaryGenerator = generateSummary;
+  private remoteSync: typeof syncAllRemoteSources;
 
-  constructor(config: Config, db: Database, clock: Clock = systemClock, summaryGenerator: SummaryGenerator = generateSummary) {
+  constructor(
+    config: Config,
+    db: Database,
+    clock: Clock = systemClock,
+    summaryGenerator: SummaryGenerator = generateSummary,
+    remoteSync: typeof syncAllRemoteSources = syncAllRemoteSources,
+  ) {
     this.config = config;
     this.db = db;
     this.clock = clock;
     this.summaryGenerator = summaryGenerator;
+    this.remoteSync = remoteSync;
     this.refreshQueueStatus();
 
   }
@@ -186,24 +195,49 @@ export class SyncManager {
   private async performSync(): Promise<void> {
     this.status.inProgress = true;
     try {
-      const remoteSources = this.config.remote_sources?.filter(source => source.enabled) || [];
-      const results: SyncResult[] = [];
-      let cachedPaths: string[] = [];
-      if (remoteSources.length > 0) {
-        const syncResult = await syncAllRemoteSources(remoteSources, result => results.push(result));
-        cachedPaths = syncResult.cachedPaths;
-      }
-      const sources = [...this.config.sources.map(expandPath), ...cachedPaths];
-      const result = scanAndIngest(this.db, sources, this.config.exclude, ({ sessionId }) =>
-        refreshSessionDays(this.db, sessionId, this.config.day_start_hour, true, this.clock.now())
+      const scan = (sources: string[]) => scanAndIngest(
+        this.db,
+        sources,
+        this.config.exclude,
+        ({ sessionId, added }) => {
+          const now = this.clock.now();
+          const activeDate = logicalDate(new Date(now).toISOString(), this.config.day_start_hour);
+          refreshSessionDays(
+            this.db, sessionId, this.config.day_start_hour, true, now, added ? activeDate : undefined,
+            summarySettingsRevision(this.config),
+          );
+        },
       );
-      this.status.lastIngestStats = {
-        ingested: result.added,
-        updated: result.updated,
-        skipped: result.unchanged,
-        errors: result.errors.length,
+      const updateStats = (local: ReturnType<typeof scan>, remote?: ReturnType<typeof scan>) => {
+        this.status.lastIngestStats = {
+          ingested: local.added + (remote?.added ?? 0),
+          updated: local.updated + (remote?.updated ?? 0),
+          skipped: local.unchanged + (remote?.unchanged ?? 0),
+          errors: local.errors.length + (remote?.errors.length ?? 0),
+        };
       };
-      this.status.lastResults = results;
+      const local = scan(this.config.sources.map(expandPath));
+      updateStats(local);
+      this.status.lastResults = [];
+      this.status.lastRun = new Date();
+      this.wakeSummaryWorker();
+
+      const remoteSources = this.config.remote_sources?.filter(source => source.enabled) || [];
+      if (remoteSources.length > 0) {
+        let syncResult: { cachedPaths: string[]; errors: string[] };
+        try {
+          syncResult = await this.remoteSync(remoteSources, result => this.status.lastResults.push(result));
+        } catch (err) {
+          syncResult = { cachedPaths: [], errors: [String(err)] };
+          this.status.lastResults.push(...remoteSources.map(source => ({
+            name: source.name,
+            success: false,
+            error: String(err),
+          })));
+        }
+        const remote = syncResult.cachedPaths.length ? scan(syncResult.cachedPaths) : undefined;
+        updateStats(local, remote);
+      }
       this.status.lastRun = new Date();
       this.wakeSummaryWorker();
     } finally {
@@ -216,6 +250,7 @@ export class SyncManager {
     const interval = this.config.auto_sync_interval;
     if (interval > 0) this.timer = setInterval(() => void this.runSync(), interval * 60 * 1000);
     seedSessionDays(this.db, this.config.day_start_hour);
+    updatePendingSummarySettings(this.db, this.config, this.clock.now());
     this.wakeSummaryWorker();
     void this.runSync();
   }
@@ -252,7 +287,7 @@ export class SyncManager {
         const dueJob = this.db.query(`SELECT project_id, date FROM summary_jobs
           WHERE paused = 0 AND processed_revision IS NOT desired_revision AND due_at_ms <= ?
           ORDER BY due_at_ms LIMIT 1`).get(this.clock.now()) as { project_id: string; date: string } | null;
-        if (!dueJob || !await runNextSummary(this.db, this.config, this.clock.now(), this.summaryGenerator)) break;
+        if (!dueJob || !await runNextSummary(this.db, this.config, () => this.clock.now(), this.summaryGenerator)) break;
         const outcome = this.db.query(`SELECT last_outcome FROM summary_jobs WHERE project_id = ? AND date = ?`)
           .get(dueJob.project_id, dueJob.date) as { last_outcome: string | null } | null;
         if (outcome?.last_outcome === "summarized") summarized++;
@@ -272,12 +307,13 @@ export class SyncManager {
 
   /** Queue all currently unsummarized groups as an explicit history backfill. */
   runSummarize(): void {
-    enqueueBackfill(this.db, this.clock.now(), this.config.day_start_hour);
+    enqueueBackfill(this.db, this.clock.now(), this.config.day_start_hour, this.config);
     this.wakeSummaryWorker();
   }
 
   retrySummaries(): void {
-    this.db.prepare(`UPDATE summary_jobs SET paused = 0, attempts = 0, error = NULL, due_at_ms = ?`).run(this.clock.now());
+    this.db.prepare(`UPDATE summary_jobs SET paused = 0, attempts = 0, error = NULL, due_at_ms = ?
+      WHERE error IS NOT NULL AND processed_revision IS NOT desired_revision`).run(this.clock.now());
     this.status.summaryError = null;
     this.wakeSummaryWorker();
   }
@@ -303,6 +339,7 @@ export class SyncManager {
     const interval = this.config.auto_sync_interval;
     if (interval > 0) this.timer = setInterval(() => void this.runSync(), interval * 60 * 1000);
     seedSessionDays(this.db, this.config.day_start_hour);
+    updatePendingSummarySettings(this.db, this.config, this.clock.now());
     this.wakeSummaryWorker();
   }
 

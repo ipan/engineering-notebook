@@ -92,10 +92,19 @@ export function renderEntryCard(entry: ProjectEntryRow, projectId: string, isSel
 }
 
 /** Render a suspense placeholder for an unsummarized date group */
-function renderUnsummarizedPlaceholder(date: string, sessionCount: number): string {
+function renderUnsummarizedPlaceholder(
+  date: string,
+  sessionCount: number,
+  job: { error: string | null; paused: number } | undefined,
+): string {
+  const message = !job
+    ? `Needs summary (${sessionCount} session${sessionCount !== 1 ? "s" : ""}). <a href="/settings">Backfill History</a> in Settings.`
+    : job.error || job.paused
+      ? `Summary failed (${sessionCount} session${sessionCount !== 1 ? "s" : ""}). Retry in Settings.`
+      : `Summary queued (${sessionCount} session${sessionCount !== 1 ? "s" : ""})`;
   return `<div class="entry-card entry-card-pending">
     <div class="entry-label">${formatDateShort(date)}</div>
-    <div class="entry-summary" style="color: var(--text-ghost); font-style: italic;">Summary queued (${sessionCount} session${sessionCount !== 1 ? "s" : ""})</div>
+    <div class="entry-summary" style="color: var(--text-ghost); font-style: italic;">${message}</div>
   </div>`;
 }
 
@@ -117,6 +126,11 @@ export function renderProjectTimeline(db: Database, projectId: string, selectedE
 
   // Find unsummarized date groups using the same logical-date calculation as the summarizer
   const unsummarizedGroups = groupSessionsByDateAndProject(db, undefined, projectId, dayStartHour);
+  const pendingJobs = db.query(`SELECT date, error, paused FROM summary_jobs
+    WHERE project_id = ? AND processed_revision IS NOT desired_revision`).all(projectId) as Array<{
+      date: string; error: string | null; paused: number;
+    }>;
+  const jobsByDate = new Map(pendingJobs.map(job => [job.date, job]));
   const unsummarizedRows = unsummarizedGroups.map(g => ({
     date: g.date,
     session_count: g.sessionIds.length,
@@ -157,7 +171,7 @@ export function renderProjectTimeline(db: Database, projectId: string, selectedE
         }
       } else {
         const count = unsummarizedByDate.get(date) || 0;
-        html += renderUnsummarizedPlaceholder(date, count);
+        html += renderUnsummarizedPlaceholder(date, count, jobsByDate.get(date));
       }
     }
   }

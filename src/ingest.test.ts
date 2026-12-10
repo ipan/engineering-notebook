@@ -3,10 +3,12 @@ import * as ingestion from "./ingest";
 const { scanSources, ingestSessions } = ingestion;
 import { initDb, closeDb } from "./db";
 import { mkdtempSync, rmSync, mkdirSync, writeFileSync, copyFileSync, symlinkSync } from "fs";
-import { join } from "path";
+import { join, relative } from "path";
 import { tmpdir } from "os";
 import { renderSessionDetail } from "./web/views/session";
 import { groupSessionsByDateAndProject } from "./summarize";
+import { parseSession } from "./parser";
+import { refreshSessionDays } from "./summary-queue";
 
 
 describe("scanSources", () => {
@@ -53,6 +55,21 @@ describe("scanSources", () => {
     expect(files.length).toBe(1);
     expect(files[0]).toContain("rollout-1.jsonl");
   });
+
+  test("does not follow directory symlinks while scanning", () => {
+    const source = join(tempDir, "source");
+    const external = join(tempDir, "external");
+    mkdirSync(source);
+    mkdirSync(external);
+    const linkedFile = join(external, "hidden.jsonl");
+    writeFileSync(linkedFile, "{}");
+    const localFile = join(source, "local.jsonl");
+    writeFileSync(localFile, "{}");
+    symlinkSync(external, join(source, "linked"), "dir");
+    const files = scanSources([source], []);
+    expect(files).toContain(localFile);
+    expect(files.some(file => file.includes("/linked/"))).toBe(false);
+  });
 });
 
 describe("ingestSessions", () => {
@@ -78,16 +95,69 @@ describe("ingestSessions", () => {
     const root = { type: "message", id: "a", parentId: null, timestamp, message: { role: "user", content: "Investigate failure" } };
     const reply = { type: "message", id: "b", parentId: "a", timestamp, message: { role: "assistant", content: "Fixed timeout" } };
     const changed: string[] = [];
-    const run = () => scan(db, [tempDir], [], ({ sessionId }: { sessionId: string }) => changed.push(sessionId));
+    let parses = 0;
+    const run = () => scan(db, [tempDir], [], ({ sessionId }: { sessionId: string }) => changed.push(sessionId), (path: string) => {
+      parses++;
+      return parseSession(path);
+    });
     writeFileSync(file, [header, root].map(row => JSON.stringify(row)).join("\n"));
     expect(run()).toEqual({ added: 1, updated: 0, unchanged: 0, errors: [] });
+    expect(parses).toBe(1);
     expect(run()).toEqual({ added: 0, updated: 0, unchanged: 1, errors: [] });
+    expect(parses).toBe(1);
     writeFileSync(file, "\n" + JSON.stringify(reply), { flag: "a" });
     expect(run()).toEqual({ added: 0, updated: 1, unchanged: 0, errors: [] });
+    expect(parses).toBe(2);
     expect(changed).toEqual(["live", "live"]);
     expect(db.query("SELECT conversation_markdown FROM conversations").all()).toEqual([
       { conversation_markdown: expect.stringContaining("Fixed timeout") },
     ]);
+  });
+
+
+  test("reconciles a legacy relative source path before applying an append", () => {
+    const file = join(tempDir, "legacy-relative.jsonl");
+    const timestamp = "2026-04-25T12:30:00Z";
+    const records = [
+      { type: "session", version: 3, id: "legacy-relative", cwd: "/work/legacy", timestamp },
+      { type: "message", id: "root", parentId: null, timestamp, message: { role: "user", content: "Inspect the cache" } },
+    ];
+    writeFileSync(file, records.map(row => JSON.stringify(row)).join("\n"));
+    const scan = Reflect.get(ingestion, "scanAndIngest");
+    expect(scan(db, [tempDir], [], () => {}).added).toBe(1);
+    db.prepare("UPDATE sessions SET source_path = ? WHERE id = ?").run(relative(process.cwd(), file), "legacy-relative");
+    writeFileSync(file, "\n" + JSON.stringify({
+      type: "message", id: "reply", parentId: "root", timestamp,
+      message: { role: "assistant", content: "Found the stale key" },
+    }), { flag: "a" });
+    expect(scan(db, [tempDir], [], () => {}).updated).toBe(1);
+    expect(db.query("SELECT conversation_markdown FROM conversations WHERE session_id = ?").get("legacy-relative"))
+      .toEqual({ conversation_markdown: expect.stringContaining("Found the stale key") });
+  });
+  test("a valid empty active branch removes the previously imported conversation", () => {
+    const file = join(tempDir, "empty-branch.jsonl");
+    const timestamp = "2026-04-25T12:30:00Z";
+    const initial = [
+      { type: "session", version: 3, id: "empty-branch", cwd: "/work/branch", timestamp },
+      { type: "message", id: "root", parentId: null, timestamp, message: { role: "user", content: "Try an approach" } },
+      { type: "message", id: "reply", parentId: "root", timestamp, message: { role: "assistant", content: "Abandoned approach" } },
+      { type: "model_usage", id: "active", parentId: "reply", activeLeafId: "reply", timestamp },
+    ];
+    writeFileSync(file, initial.map(row => JSON.stringify(row)).join("\n"));
+    const scan = Reflect.get(ingestion, "scanAndIngest");
+    const onChange = ({ sessionId }: { sessionId: string }) => refreshSessionDays(db, sessionId, 5, true);
+    expect(scan(db, [tempDir], [], onChange).added).toBe(1);
+    expect(db.query("SELECT count(*) AS n FROM summary_jobs").get()).toEqual({ n: 1 });
+
+    writeFileSync(file, "\n" + JSON.stringify({
+      type: "model_usage", id: "empty", parentId: null, activeLeafId: null, timestamp,
+    }), { flag: "a" });
+    expect(scan(db, [tempDir], [], onChange)).toEqual({ added: 0, updated: 1, unchanged: 0, errors: [] });
+    expect(db.query("SELECT message_count FROM sessions WHERE id = 'empty-branch'").get()).toEqual({ message_count: 0 });
+    expect(db.query("SELECT conversation_markdown FROM conversations WHERE session_id = 'empty-branch'").get())
+      .toEqual({ conversation_markdown: "" });
+    expect(db.query("SELECT count(*) AS n FROM session_day_contributions").get()).toEqual({ n: 0 });
+    expect(db.query("SELECT count(*) AS n FROM summary_jobs").get()).toEqual({ n: 0 });
   });
 
   test.each(["pi", "omp"] as const)("ingests only the active %s branch", (format) => {

@@ -22,7 +22,7 @@ export function createApp(db: Database, syncManager: SyncManager, configPath = r
     const origin = c.req.header("Origin");
     if (origin) {
       try {
-        if (new URL(origin).host !== authority) return c.text("Cross-origin request denied", 403);
+        if (new URL(origin).origin !== new URL(c.req.url).origin) return c.text("Cross-origin request denied", 403);
       } catch {
         return c.text("Invalid Origin", 403);
       }

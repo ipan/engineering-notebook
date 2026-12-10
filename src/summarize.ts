@@ -14,9 +14,14 @@ async function readStream(stream: ReadableStream<Uint8Array> | null): Promise<st
   return await new Response(stream).text();
 }
 
+export class SummaryProviderError extends Error {
+  constructor(message: string, readonly permanent: boolean) {
+    super(message);
+  }
+}
 function findCodex(): string {
   const codex = Bun.which("codex");
-  if (!codex) throw new Error("Codex CLI is not on PATH. Install Codex and run `codex login`.");
+  if (!codex) throw new SummaryProviderError("Codex CLI is not on PATH. Install Codex and run `codex login`.", true);
   return codex;
 }
 
@@ -60,7 +65,9 @@ async function generateWithCodex(
     ]);
     if (exitCode !== 0) {
       const detail = stderr.trim().split("\n").at(-1)?.slice(0, 500);
-      throw new Error(`Codex exited with code ${exitCode}${detail ? `: ${detail}` : ""}. Check \`codex login status\` and your summary model settings.`);
+      const message = `Codex exited with code ${exitCode}${detail ? `: ${detail}` : ""}. Check \`codex login status\` and your summary model settings.`;
+      const permanent = /not logged in|not authenticated|authentication required|unauthorized|invalid credentials/i.test(stderr);
+      throw new SummaryProviderError(message, permanent);
     }
     return parseCodexSummary(text);
   } finally {

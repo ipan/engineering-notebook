@@ -31,7 +31,11 @@ switch (command) {
       const opener = process.platform === "darwin" ? "open"
         : process.platform === "win32" ? "cmd" : "xdg-open";
       const args = process.platform === "win32" ? ["/c", "start", "", url] : [url];
-      Bun.spawn([opener, ...args], { stdout: "ignore", stderr: "ignore" });
+      try {
+        Bun.spawn([opener, ...args], { stdout: "ignore", stderr: "ignore" });
+      } catch {
+        console.error(`Could not open a browser. Visit ${server.url}`);
+      }
     }
     break;
   }

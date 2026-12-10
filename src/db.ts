@@ -96,7 +96,7 @@ export function initDb(dbPath: string): Database {
       attempts INTEGER NOT NULL DEFAULT 0,
       error TEXT,
       paused INTEGER NOT NULL DEFAULT 0,
-      last_outcome TEXT,
+      summary_settings_revision TEXT,
       PRIMARY KEY (project_id, date)
     );
 
@@ -123,6 +123,9 @@ export function initDb(dbPath: string): Database {
 
   if (!db.query("SELECT 1 FROM pragma_table_info('summary_jobs') WHERE name = 'last_outcome'").get()) {
     db.exec("ALTER TABLE summary_jobs ADD COLUMN last_outcome TEXT");
+  }
+  if (!db.query("SELECT 1 FROM pragma_table_info('summary_jobs') WHERE name = 'summary_settings_revision'").get()) {
+    db.exec("ALTER TABLE summary_jobs ADD COLUMN summary_settings_revision TEXT");
   }
 
   _db = db;

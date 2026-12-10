@@ -15,6 +15,7 @@ export type SessionContent = {
   startedAt: string;
   endedAt: string | null;
   messages: ParsedMessage[];
+  emptyActiveBranch?: boolean;
 };
 
 export const assistantNames: Record<SessionFormat, string> = {
@@ -63,6 +64,7 @@ export function parseTreeSession(
   let endedAt = startedAt;
   let fallbackLeaf: string | undefined;
   let leaf: string | null | undefined;
+  let emptyActiveBranch = false;
   let isOmp = ompTitle || filePath.replace(/\\/g, "/").includes("/.omp/");
 
   function append(entry: SessionRecord) {
@@ -83,10 +85,15 @@ export function parseTreeSession(
     }
     if (typeof entry.id !== "string") continue;
     entries.set(entry.id, entry);
-    if (entry.activeLeafId === null || typeof entry.activeLeafId === "string") {
+    if (entry.activeLeafId === null) {
+      leaf = null;
+      emptyActiveBranch = true;
+    } else if (typeof entry.activeLeafId === "string") {
       leaf = entry.activeLeafId;
+      emptyActiveBranch = false;
     } else {
       leaf = fallbackLeaf = entry.id;
+      emptyActiveBranch = false;
     }
   }
 
@@ -117,6 +124,7 @@ export function parseTreeSession(
     startedAt,
     endedAt: endedAt || null,
     messages,
+    emptyActiveBranch: version >= 2 && leaf === null && emptyActiveBranch,
   };
 }
 

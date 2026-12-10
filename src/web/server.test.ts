@@ -170,6 +170,14 @@ describe("server", () => {
     expect(originRejected.status).toBe(403);
   });
 
+  test("rejects HTTPS origin against the local HTTP server", async () => {
+    const response = await app.request("/api/sync", {
+      method: "POST",
+      headers: { Host: "localhost", Origin: "https://localhost" },
+    });
+    expect(response.status).toBe(403);
+  });
+
   test("project reads render without invoking on-demand summarization", async () => {
     const response = await app.request("/projects?project=unknown");
     expect(response.status).toBe(200);
