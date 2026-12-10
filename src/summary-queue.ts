@@ -42,9 +42,8 @@ export function seedSessionDays(db: Database, dayStartHour: number): void {
     }>;
   const pendingSessions = pending.map(job => ({
     ...job,
-    sessionIds: (db.query(`SELECT session_id FROM session_day_contributions
-      WHERE project_id = ? AND date = ?`).all(job.project_id, job.date) as Array<{ session_id: string }>)
-      .map(row => row.session_id),
+    contributions: db.query(`SELECT session_id, conversation FROM session_day_contributions
+      WHERE project_id = ? AND date = ? ORDER BY session_id`).all(job.project_id, job.date) as ContributionRow[],
   }));
 
   db.transaction(() => {
@@ -65,15 +64,18 @@ export function seedSessionDays(db: Database, dayStartHour: number): void {
       paused: number; settingsRevision: string | null;
     }>();
     for (const job of pendingSessions) {
-      for (const sessionId of job.sessionIds) {
-        const locations = db.query(`SELECT project_id, date FROM session_day_contributions WHERE session_id = ?`)
-          .all(sessionId) as Array<{ project_id: string; date: string }>;
-        for (const location of locations) {
-          const key = `${location.project_id}\0${location.date}`;
+      for (const contribution of job.contributions) {
+        const session = db.query(`SELECT project_id, started_at FROM sessions WHERE id = ?`)
+          .get(contribution.session_id) as { project_id: string; started_at: string } | null;
+        if (!session) continue;
+        const chunks = splitConversationByDay(contribution.conversation, dayStartHour);
+        const dates = chunks ? [...chunks.keys()] : [logicalDate(session.started_at, dayStartHour)];
+        for (const date of dates) {
+          const key = `${session.project_id}\0${date}`;
           const previous = restored.get(key);
           restored.set(key, {
-            projectId: location.project_id,
-            date: location.date,
+            projectId: session.project_id,
+            date,
             dueAt: previous ? Math.min(previous.dueAt, job.due_at_ms) : job.due_at_ms,
             attempts: Math.max(previous?.attempts ?? 0, job.attempts),
             error: previous?.error ?? job.error,

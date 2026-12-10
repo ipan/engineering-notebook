@@ -192,4 +192,16 @@ describe("summary queue revisions", () => {
       { date: "2026-12-10", due_at_ms: oldJob!.due_at_ms },
     ]);
   });
+
+  test("reindexing a multiday session restores only days that were pending", () => {
+    db.query("UPDATE sessions SET started_at = ? WHERE id = ?").run("2026-12-09T10:00:00Z", "s");
+    db.query("UPDATE conversations SET conversation_markdown = ? WHERE session_id = ?").run(
+      "**User (2026-12-09 10:00):** Archived day\n**User (2026-12-10 10:00):** Active day.", "s",
+    );
+    seedSessionDays(db, 5);
+    db.prepare(`INSERT INTO summary_jobs (project_id, date, desired_revision, due_at_ms)
+      VALUES ('p', '2026-12-10', 'pending-today', 60000)`).run();
+    seedSessionDays(db, 6);
+    expect(db.query("SELECT date FROM summary_jobs").all()).toEqual([{ date: "2026-12-10" }]);
+  });
 });
