@@ -272,7 +272,7 @@ export class SyncManager {
 
   /** Queue all currently unsummarized groups as an explicit history backfill. */
   runSummarize(): void {
-    enqueueBackfill(this.db, this.clock.now());
+    enqueueBackfill(this.db, this.clock.now(), this.config.day_start_hour);
     this.wakeSummaryWorker();
   }
 

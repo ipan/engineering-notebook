@@ -91,10 +91,12 @@ export function refreshSessionDays(db: Database, sessionId: string, dayStartHour
 }
 
 /** Explicitly queue existing groups not covered by a current journal entry. */
-export function enqueueBackfill(db: Database, now = Date.now()): number {
+export function enqueueBackfill(db: Database, now = Date.now(), dayStartHour = 5): number {
+  const activeDate = logicalDate(new Date(now).toISOString(), dayStartHour);
   const groups = groupSessionsByDateAndProject(db);
   let queued = 0;
   for (const group of groups) {
+    if (group.date === activeDate) continue;
     db.transaction(() => {
       for (let i = 0; i < group.sessionIds.length; i++) {
         const id = group.sessionIds[i]!;

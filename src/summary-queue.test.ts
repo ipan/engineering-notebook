@@ -34,8 +34,17 @@ describe("summary queue revisions", () => {
     expect(enqueueBackfill).toBeFunction();
     refreshSessionDays(db, "s", 5, false);
     expect(db.query("SELECT count(*) AS n FROM summary_jobs").get()).toEqual({ n: 0 });
-    expect(enqueueBackfill(db)).toBe(1);
+    expect(enqueueBackfill(db, Date.parse("2026-12-11T12:00:00Z"), 5)).toBe(1);
     expect(db.query("SELECT count(*) AS n FROM summary_jobs").get()).toEqual({ n: 1 });
+  });
+
+  test("history backfill excludes the current logical day", () => {
+    db.query("UPDATE sessions SET started_at = ? WHERE id = ?").run("2026-12-10T10:00:00Z", "s");
+    db.query("UPDATE conversations SET conversation_markdown = ? WHERE session_id = ?").run(
+      "**User (2026-12-10 10:00):** Current work\\n**Pi (2026-12-10 10:01):** Still active.", "s",
+    );
+    expect(enqueueBackfill(db, Date.parse("2026-12-10T12:00:00Z"), 5)).toBe(0);
+    expect(db.query("SELECT count(*) AS n FROM summary_jobs").get()).toEqual({ n: 0 });
   });
 
   test("revisions change only when the logical-day transcript changes", () => {
