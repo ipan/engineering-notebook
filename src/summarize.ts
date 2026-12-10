@@ -127,7 +127,7 @@ async function getClaudeAuthIssue(): Promise<string | null> {
   try {
     const parsed = JSON.parse(stdout) as { loggedIn?: boolean; authMethod?: string };
     if (parsed.loggedIn === false) {
-      return "Claude Code is not logged in. Run `claude auth login` and retry `engineering-notebook summarize --all`.";
+      return "Claude Code is not logged in. Run `claude auth login`, then choose Retry Failed Summaries in notebook Settings.";
     }
   } catch {
     // If format changes, don't block summarize on parse failure.
@@ -508,22 +508,35 @@ async function generateWithClaude(prompt: string, model: string): Promise<string
   return responseText;
 }
 
+/** Generate a result without publishing it, for callers that need revision checks. */
+export async function generateSummary(
+  group: SessionGroup,
+  config: Readonly<SummaryConfig> = defaultSummaryConfig,
+): Promise<{ result: SummaryResult; model: string }> {
+  const claude = config.summary_provider === "claude";
+  const model = config.summary_model.trim() || (claude ? CLAUDE_MODEL : CODEX_MODEL);
+  const prompt = buildJournalPrompt(group, config.summary_instructions, !claude);
+  const result = claude
+    ? parseSummaryResponse(await generateWithClaude(prompt, model))
+    : await generateWithCodex(prompt, model, config.summary_reasoning_effort);
+  return { result, model };
+}
+
 /** Generate and persist a journal entry with the selected backend. */
 export async function summarizeGroup(
   group: SessionGroup,
   db: Database,
   config: Readonly<SummaryConfig> = defaultSummaryConfig,
 ): Promise<{ skipped: boolean; skipReason?: string }> {
-  const claude = config.summary_provider === "claude";
-  const model = config.summary_model.trim() || (claude ? CLAUDE_MODEL : CODEX_MODEL);
-  const prompt = buildJournalPrompt(group, config.summary_instructions, !claude);
-  const parsed = claude
-    ? parseSummaryResponse(await generateWithClaude(prompt, model))
-    : await generateWithCodex(prompt, model, config.summary_reasoning_effort);
-
-  upsertJournalEntry(db, group, parsed, model);
-  return { skipped: parsed.skipped, skipReason: parsed.skipped ? parsed.skipReason : undefined };
+  const { result, model } = await generateSummary(group, config);
+  upsertJournalEntry(db, group, result, model);
+  return { skipped: result.skipped, skipReason: result.skipped ? result.skipReason : undefined };
 }
+
+export type SummaryGenerator = (
+  group: SessionGroup,
+  config: Readonly<SummaryConfig>,
+) => Promise<{ result: SummaryResult; model: string }>;
 
 /** Summarize all unsummarized groups */
 export async function summarizeAll(

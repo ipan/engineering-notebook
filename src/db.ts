@@ -98,6 +98,11 @@ export function initDb(dbPath: string): Database {
       paused INTEGER NOT NULL DEFAULT 0,
       PRIMARY KEY (project_id, date)
     );
+
+    CREATE TABLE IF NOT EXISTS app_state (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL
+    );
   `);
 
   // Migrations
